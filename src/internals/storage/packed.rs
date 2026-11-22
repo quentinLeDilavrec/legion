@@ -145,9 +145,15 @@ impl<T> ComponentVec<T> {
                         *len,
                     )
                 };
+                let len = *len;
+
+                // Safety: The elements were moved into the new allocation, so forget them before the
+                // assignment below drops the old value (which would otherwise drop them twice).
+                // The assignment still releases our reference to the shared allocation.
+                unsafe { self.forget_elements() };
                 *self = Self::Loose {
                     raw: new_alloc,
-                    len: *len,
+                    len,
                     last_written: epoch,
                 };
             }
@@ -178,6 +184,11 @@ impl<T> ComponentVec<T> {
         debug_assert_ne!(std::mem::size_of::<T>(), 0);
         debug_assert!(dst.capacity() >= offset.checked_add(len).unwrap());
         unsafe { std::ptr::copy_nonoverlapping(ptr.as_ptr(), dst.ptr().as_ptr().add(offset), len) };
+
+        // The elements were moved into `dst`, so forget them before the assignment below drops the
+        // old value (which would otherwise drop them twice).
+        // The assignment still releases the old buffer.
+        unsafe { self.forget_elements() };
         *self = Self::Packed {
             raw: dst,
             offset,
@@ -345,10 +356,10 @@ impl<T: Component> UnknownComponentStorage for PackedStorage<T> {
             let (ptr, len) = self.get_raw(src_archetype).unwrap();
             unsafe { dst.extend_memcopy_raw(dst_archetype, ptr, len) };
 
-            // The components were memcopied into the destination, so forget them in the source
+            let src_allocation = &mut self.allocations[src_index];
+            // Safety: The components were memcopied into the destination, so forget them in the source
             // (without running their destructors) and then drop the now-empty vec so that its
             // buffer, or its reference to a shared packed buffer, is released.
-            let src_allocation = &mut self.allocations[src_index];
             unsafe { src_allocation.forget_elements() };
             *src_allocation = ComponentVec::new();
         }
@@ -684,6 +695,153 @@ mod test {
         let mut storage = PackedStorage::<usize>::default();
         storage.insert_archetype(ArchetypeIndex(0), Some(0));
         assert!(storage.fragmentation().is_finite());
+    }
+
+    // ---- Tests checking double drops ----
+
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    /// Component that records how many times it has been dropped, via a per-test counter.
+    ///
+    /// `Component` requires `Send + Sync`, hence the atomic counter.
+    struct DropCounter {
+        _value: u64,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Builds `count` droppable elements and returns them as a `ManuallyDrop` array-like vec,
+    /// so tests can memcopy them into a `ComponentVec` without them being dropped.
+    fn make_elements(
+        drops: &Arc<AtomicUsize>,
+        count: usize,
+    ) -> std::mem::ManuallyDrop<Vec<DropCounter>> {
+        std::mem::ManuallyDrop::new(
+            (0..count as u64)
+                .map(|i| {
+                    DropCounter {
+                        _value: i,
+                        drops: Arc::clone(drops),
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    /// Double-drop test: `pack` memcopies the elements into the shared allocation and then overwrites `*self`,
+    /// which used to run `Drop` on the elements that had just been moved.
+    #[test]
+    fn pack_does_not_drop_elements() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        {
+            let mut vec = ComponentVec::<DropCounter>::new();
+            let data = make_elements(&drops, 3);
+            unsafe {
+                vec.extend_memcopy(0, data.as_ptr(), data.len());
+                vec.pack(Rc::new(RawAlloc::new(3)), 0);
+            }
+            assert_eq!(
+                drops.load(Ordering::SeqCst),
+                0,
+                "pack dropped elements it only moved"
+            );
+            assert_eq!(vec.len(), 3);
+        }
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            3,
+            "each element must be dropped exactly once"
+        );
+    }
+
+    /// Double-drop test: growing a `Packed` vec moves the elements into a new `Loose` allocation
+    /// and must not drop the old copies.
+    #[test]
+    fn grow_from_packed_does_not_drop_elements() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        {
+            let mut vec = ComponentVec::<DropCounter>::new();
+            let data = make_elements(&drops, 3);
+            unsafe {
+                vec.extend_memcopy(0, data.as_ptr(), data.len());
+                vec.pack(Rc::new(RawAlloc::new(3)), 0);
+            }
+            vec.ensure_capacity(0, 1);
+            assert!(matches!(vec, ComponentVec::Loose { .. }));
+            assert_eq!(
+                drops.load(Ordering::SeqCst),
+                0,
+                "grow dropped elements it only moved"
+            );
+            assert_eq!(vec.len(), 3);
+        }
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            3,
+            "each element must be dropped exactly once"
+        );
+    }
+
+    /// Double-drop test: re-packing an already packed vec moves it into a new shared allocation.
+    #[test]
+    fn repack_does_not_drop_elements() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        {
+            let mut vec = ComponentVec::<DropCounter>::new();
+            let data = make_elements(&drops, 3);
+            unsafe {
+                vec.extend_memcopy(0, data.as_ptr(), data.len());
+                vec.pack(Rc::new(RawAlloc::new(3)), 0);
+                vec.pack(Rc::new(RawAlloc::new(4)), 1);
+            }
+            assert_eq!(
+                drops.load(Ordering::SeqCst),
+                0,
+                "re-pack dropped elements it only moved"
+            );
+        }
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            3,
+            "each element must be dropped exactly once"
+        );
+    }
+
+    /// Double-drop test through the public storage API:
+    /// `pack` followed by a write that forces the packed archetype to become loose again.
+    #[test]
+    fn storage_pack_then_grow_drops_each_element_once() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        {
+            let mut storage = PackedStorage::<DropCounter>::default();
+            storage.insert_archetype(ArchetypeIndex(0), Some(0));
+            let data = make_elements(&drops, 3);
+            unsafe { storage.extend_memcopy(ArchetypeIndex(0), data.as_ptr(), data.len()) };
+
+            storage.pack(0);
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+            let more = make_elements(&drops, 2);
+            unsafe { storage.extend_memcopy(ArchetypeIndex(0), more.as_ptr(), more.len()) };
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                storage.get(ArchetypeIndex(0)).unwrap().into_slice().len(),
+                5
+            );
+        }
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            5,
+            "each element must be dropped exactly once"
+        );
     }
 
     // ---- Tests checking overflows and leaks ----
