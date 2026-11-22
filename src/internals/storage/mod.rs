@@ -1,4 +1,5 @@
 use std::{
+    any::Any,
     collections::{HashMap, HashSet},
     hash::BuildHasherDefault,
     ops::{Deref, DerefMut, Index, IndexMut},
@@ -7,7 +8,6 @@ use std::{
 
 use archetype::ArchetypeIndex;
 use component::{Component, ComponentTypeId};
-use downcast_rs::{impl_downcast, Downcast};
 
 use crate::internals::hash::ComponentTypeIdHasher;
 
@@ -117,7 +117,7 @@ pub fn next_component_version() -> u64 {
 
 /// A storage location for component data slices. Each component storage may hold one slice for
 /// each archetype inserted into the storage. The type of component stored is not known statically.
-pub trait UnknownComponentStorage: Downcast + Send + Sync {
+pub trait UnknownComponentStorage: Any + Send + Sync {
     /// Returns this storage's packing interface, if it supports packing.
     ///
     /// Storages that have no notion of repacking (the default) return `None`, and are skipped by
@@ -183,7 +183,18 @@ pub trait UnknownComponentStorage: Downcast + Send + Sync {
     /// should not be required before `extend_memcopy` is called.
     fn ensure_capacity(&mut self, archetype: ArchetypeIndex, space: usize);
 }
-impl_downcast!(UnknownComponentStorage);
+
+impl dyn UnknownComponentStorage {
+    /// Returns a reference to the concrete storage type `T`, if this storage is a `T`.
+    pub fn downcast_ref<T: UnknownComponentStorage>(&self) -> Option<&T> {
+        (self as &dyn Any).downcast_ref()
+    }
+
+    /// Returns a mutable reference to the concrete storage type `T`, if this storage is a `T`.
+    pub fn downcast_mut<T: UnknownComponentStorage>(&mut self) -> Option<&mut T> {
+        (self as &mut dyn Any).downcast_mut()
+    }
+}
 
 /// An optional capability of a component storage: rearranging its archetype slices in memory to
 /// make iteration over several archetypes cheaper.
@@ -520,10 +531,11 @@ impl<'a> MultiMut<'a> {
         // by calling claim() multiple times for the same component.
         // However, the caller is responsible for not doing this as part of claim's safety rules.
         // We validate this in debug builds.
-        self.components
-            .storages
-            .get_mut(&type_id)
-            .and_then(|cell| unsafe { Self::extend_lifetime(cell) }.downcast_mut())
+        self.components.storages.get_mut(&type_id).and_then(|cell| {
+            unsafe { Self::extend_lifetime(cell) }
+                .deref_mut()
+                .downcast_mut()
+        })
     }
 
     /// Claims exclusive access to a component storage.

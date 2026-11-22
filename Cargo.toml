@@ -9,7 +9,7 @@ categories = ["game-engines", "data-structures"]
 readme = "readme.md"
 license = "MIT"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.86"
 
 [workspace]
 members = ["codegen"]
@@ -73,7 +73,7 @@ wasm-bindgen = ["uuid/js"]
 legion_codegen = { path = "codegen", version = "0.4.0", optional = true }
 smallvec = "1.16"
 itertools = "0.15"
-downcast-rs = "2.0"
+
 paste = "1.0.15"
 parking_lot = "0.12"
 bit-set = "0.11"

@@ -4,7 +4,7 @@
 //! external to entities.
 
 use std::{
-    any::TypeId,
+    any::{Any, TypeId},
     collections::{hash_map::Entry, HashMap},
     fmt::{Display, Formatter},
     hash::{BuildHasherDefault, Hasher},
@@ -12,7 +12,6 @@ use std::{
 };
 
 use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
-use downcast_rs::{impl_downcast, Downcast};
 
 use crate::internals::{
     hash::ComponentTypeIdHasher,
@@ -63,9 +62,26 @@ impl Display for ResourceTypeId {
 }
 
 /// Blanket trait for resource types.
-pub trait Resource: 'static + Downcast {}
+pub trait Resource: Any {}
 impl<T> Resource for T where T: 'static {}
-impl_downcast!(Resource);
+
+impl dyn Resource {
+    /// Returns a reference to the concrete resource `T`, if this resource is a `T`.
+    pub fn downcast_ref<T: Resource>(&self) -> Option<&T> {
+        (self as &dyn Any).downcast_ref()
+    }
+
+    /// Returns a mutable reference to the concrete resource `T`, if this resource is a `T`.
+    pub fn downcast_mut<T: Resource>(&mut self) -> Option<&mut T> {
+        (self as &mut dyn Any).downcast_mut()
+    }
+
+    /// Converts the boxed resource into a `Box<T>`, if this resource is a `T`.
+    pub fn downcast<T: Resource>(self: Box<Self>) -> Option<Box<T>> {
+        let any: Box<dyn Any> = self;
+        any.downcast().ok()
+    }
+}
 
 /// Trait which is implemented for tuples of resources and singular resources. This abstracts
 /// fetching resources to allow for ergonomic fetching.
@@ -317,8 +333,7 @@ impl Resources {
             let resource = self
                 .internal
                 .remove(&ResourceTypeId::of::<T>())?
-                .downcast::<T>()
-                .ok()?;
+                .downcast::<T>()?;
             Some(*resource)
         }
     }
