@@ -1,0 +1,24 @@
+[package]
+name = "legion-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+legion = { path = ".." }
+
+# Use independent workspace for fuzzers
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "world"
+path = "fuzz_targets/world.rs"
+test = false
+doc = false
+bench = false
