@@ -16,58 +16,89 @@ use super::{
     PackableStorage, UnknownComponentStorage,
 };
 
+/// The memory backing a [`ComponentVec`]. A buffer only owns memory, never the elements stored in
+/// it, so replacing a buffer never drops any elements.
 #[derive(Debug)]
-enum ComponentVec<T> {
+enum Buffer<T> {
+    /// A window into an allocation shared with other archetypes.
     Packed {
         raw: Rc<RawAlloc<T>>,
         offset: usize,
-        len: usize,
         cap: usize,
     },
+    /// An allocation owned exclusively by a single archetype.
     Loose {
         raw: RawAlloc<T>,
-        len: usize,
         last_written: Epoch,
     },
 }
 
-impl<T> ComponentVec<T> {
-    fn new() -> Self {
+impl<T> Buffer<T> {
+    fn empty() -> Self {
         Self::Loose {
             raw: RawAlloc::new(0),
-            len: 0,
             last_written: 0,
+        }
+    }
+}
+
+/// The components of a single archetype.
+///
+/// Owns the `len` initialized elements at the start of its [`Buffer`], and drops them when it is
+/// dropped.
+#[derive(Debug)]
+struct ComponentVec<T> {
+    buffer: Buffer<T>,
+    len: usize,
+}
+
+impl<T> ComponentVec<T> {
+    fn new() -> Self {
+        Self {
+            buffer: Buffer::empty(),
+            len: 0,
         }
     }
 
     fn should_pack(&self, epoch_threshold: Epoch) -> bool {
-        match self {
-            Self::Loose { last_written, .. } => *last_written <= epoch_threshold,
-            _ => true,
+        match &self.buffer {
+            Buffer::Loose { last_written, .. } => *last_written <= epoch_threshold,
+            Buffer::Packed { .. } => true,
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        match &self.buffer {
+            Buffer::Packed { cap, .. } => *cap,
+            Buffer::Loose { raw, .. } => raw.capacity(),
         }
     }
 
     fn as_raw_slice(&self) -> (NonNull<T>, usize) {
-        match self {
-            Self::Packed {
-                raw, offset, len, ..
-            } => {
-                // Safety: a packed slice always lies within the shared allocation,
-                // i.e. `offset + len <= raw.capacity()` (established in `ComponentVec::pack`),
-                // so `add` stays in bounds.
-                (unsafe { raw.ptr().add(*offset) }, *len)
-            }
-            Self::Loose { raw, len, .. } => (raw.ptr(), *len),
-        }
+        let ptr = match &self.buffer {
+            // Safety: a packed slice always lies within the shared allocation,
+            // i.e. `offset + cap <= raw.capacity()` (established in `ComponentVec::pack`),
+            // so `add` stays in bounds.
+            Buffer::Packed { raw, offset, .. } => unsafe { raw.ptr().add(*offset) },
+            Buffer::Loose { raw, .. } => raw.ptr(),
+        };
+        (ptr, self.len)
     }
 
     fn estimate_fragmentation(&self) -> f32 {
-        match self {
-            Self::Loose { .. } => 1f32,
-            Self::Packed { len, cap, .. } => {
-                let empty = cap - len;
+        match &self.buffer {
+            Buffer::Loose { .. } => 1f32,
+            Buffer::Packed { cap, .. } => {
+                let empty = cap - self.len;
                 f32::min(1f32, empty as f32 * size_of::<T>() as f32 / 16f32)
             }
+        }
+    }
+
+    /// Records a write at `epoch`. Packed buffers are not tracked.
+    fn mark_written(&mut self, epoch: Epoch) {
+        if let Buffer::Loose { last_written, .. } = &mut self.buffer {
+            *last_written = epoch;
         }
     }
 
@@ -75,25 +106,14 @@ impl<T> ComponentVec<T> {
         self.ensure_capacity(epoch, count);
         let (dst, len) = self.as_raw_slice();
         unsafe { std::ptr::copy_nonoverlapping(ptr, dst.as_ptr().add(len), count) };
-        match self {
-            Self::Packed { len, .. } => *len += count,
-            Self::Loose {
-                len, last_written, ..
-            } => {
-                *len += count;
-                *last_written = epoch;
-            }
-        }
+        self.len += count;
+        self.mark_written(epoch);
     }
 
     fn ensure_capacity(&mut self, epoch: Epoch, space: usize) {
-        let (cap, len) = match self {
-            Self::Packed { cap, len, .. } => (*cap, *len),
-            Self::Loose { raw, len, .. } => (raw.capacity(), *len),
-        };
-
-        if cap - len < space {
-            let new_capacity = len
+        if self.capacity() - self.len < space {
+            let new_capacity = self
+                .len
                 .checked_mul(2)
                 .and_then(|doubled| doubled.checked_add(space))
                 .expect("component storage capacity overflow");
@@ -105,96 +125,74 @@ impl<T> ComponentVec<T> {
         let (ptr, len) = self.as_raw_slice();
         assert!(len > index);
 
-        unsafe {
+        let value = unsafe {
             let item_ptr = ptr.as_ptr().add(index);
             let last_ptr = ptr.as_ptr().add(len - 1);
             if index < len - 1 {
                 std::ptr::swap(item_ptr, last_ptr);
             }
-            let value = std::ptr::read(last_ptr);
-            match self {
-                Self::Packed { len, .. } => *len -= 1,
-                Self::Loose {
-                    len, last_written, ..
-                } => {
-                    *len -= 1;
-                    *last_written = epoch;
-                }
-            }
-            value
-        }
+            std::ptr::read(last_ptr)
+        };
+        self.len -= 1;
+        self.mark_written(epoch);
+        value
     }
 
     fn grow(&mut self, epoch: Epoch, new_capacity: usize) {
         debug_assert_ne!(std::mem::size_of::<T>(), 0);
 
-        match self {
-            Self::Packed {
-                raw,
-                offset,
-                len,
-                cap,
-            } => {
+        match &mut self.buffer {
+            Buffer::Packed { cap, .. } => {
                 // if we are currently packed, then allocate new storage and switch to loose
                 debug_assert!(*cap < new_capacity);
                 let new_alloc = RawAlloc::new(new_capacity);
+                let (src, len) = self.as_raw_slice();
                 unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        raw.ptr().as_ptr().add(*offset),
-                        new_alloc.ptr().as_ptr(),
-                        *len,
-                    )
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), new_alloc.ptr().as_ptr(), len)
                 };
-                let len = *len;
 
-                // Safety: The elements were moved into the new allocation, so forget them before the
-                // assignment below drops the old value (which would otherwise drop them twice).
-                // The assignment still releases our reference to the shared allocation.
-                unsafe { self.forget_elements() };
-                *self = Self::Loose {
+                // This only releases our reference to the shared allocation; the elements now
+                // live in the new buffer.
+                self.buffer = Buffer::Loose {
                     raw: new_alloc,
-                    len,
                     last_written: epoch,
                 };
             }
-            Self::Loose {
-                raw, last_written, ..
-            } => {
+            Buffer::Loose { raw, last_written } => {
                 // if we are already free, try and resize the allocation
                 raw.grow(new_capacity);
                 *last_written = epoch;
             }
-        };
-    }
-
-    /// Forgets all elements without dropping them, leaving the vec empty but still owning its
-    /// buffer.
-    ///
-    /// # Safety
-    /// The caller must have moved the elements out (e.g. by memcopy), so that dropping this vec
-    /// does not double-drop them.
-    unsafe fn forget_elements(&mut self) {
-        match self {
-            Self::Packed { len, .. } | Self::Loose { len, .. } => *len = 0,
         }
     }
 
+    /// Moves the elements into `dst` at `offset`, and makes `dst` the new backing buffer.
+    ///
+    /// # Safety
+    /// `dst` must have room for `len` elements starting at `offset`, and that range must not be
+    /// used by anything else.
     unsafe fn pack(&mut self, dst: Rc<RawAlloc<T>>, offset: usize) {
         let (ptr, len) = self.as_raw_slice();
         debug_assert_ne!(std::mem::size_of::<T>(), 0);
         debug_assert!(dst.capacity() >= offset.checked_add(len).unwrap());
         unsafe { std::ptr::copy_nonoverlapping(ptr.as_ptr(), dst.ptr().as_ptr().add(offset), len) };
 
-        // The elements were moved into `dst`, so forget them before the assignment below drops the
-        // old value (which would otherwise drop them twice).
-        // The assignment still releases the old buffer.
-        unsafe { self.forget_elements() };
-        *self = Self::Packed {
+        // This only releases the old buffer; the elements now live in `dst`.
+        self.buffer = Buffer::Packed {
             raw: dst,
             offset,
-            len,
             cap: len,
-        }
+        };
+    }
+
+    /// Releases the buffer without dropping any elements, leaving an empty vec.
+    ///
+    /// # Safety
+    /// The caller must have moved the elements out (e.g. by memcopy), so that they are not
+    /// dropped twice.
+    unsafe fn reset_after_move_out(&mut self) {
+        self.len = 0;
+        self.buffer = Buffer::empty();
     }
 }
 
@@ -356,12 +354,10 @@ impl<T: Component> UnknownComponentStorage for PackedStorage<T> {
             let (ptr, len) = self.get_raw(src_archetype).unwrap();
             unsafe { dst.extend_memcopy_raw(dst_archetype, ptr, len) };
 
-            let src_allocation = &mut self.allocations[src_index];
-            // Safety: The components were memcopied into the destination, so forget them in the source
-            // (without running their destructors) and then drop the now-empty vec so that its
-            // buffer, or its reference to a shared packed buffer, is released.
-            unsafe { src_allocation.forget_elements() };
-            *src_allocation = ComponentVec::new();
+            // Safety: The components were memcopied into the destination, so reset the source
+            // without running their destructors. This also releases its buffer,
+            // or its reference to a shared packed buffer.
+            unsafe { self.allocations[src_index].reset_after_move_out() };
         }
 
         // update slice pointers
@@ -775,7 +771,7 @@ mod test {
                 vec.pack(Rc::new(RawAlloc::new(3)), 0);
             }
             vec.ensure_capacity(0, 1);
-            assert!(matches!(vec, ComponentVec::Loose { .. }));
+            assert!(matches!(vec.buffer, Buffer::Loose { .. }));
             assert_eq!(
                 drops.load(Ordering::SeqCst),
                 0,
@@ -847,10 +843,7 @@ mod test {
     // ---- Tests checking overflows and leaks ----
 
     fn loose_capacity<T>(vec: &ComponentVec<T>) -> usize {
-        match vec {
-            ComponentVec::Loose { raw, .. } => raw.capacity(),
-            ComponentVec::Packed { cap, .. } => *cap,
-        }
+        vec.capacity()
     }
 
     /// Overflow test: growing a `Packed` vec allocates `len` elements instead of `new_capacity`, so the
@@ -866,7 +859,8 @@ mod test {
             vec.extend_memcopy(0, data.as_ptr(), data.len());
             vec.pack(Rc::new(RawAlloc::new(3)), 0);
         }
-        assert!(matches!(vec, ComponentVec::Packed { len: 3, cap: 3, .. }));
+        assert!(matches!(vec.buffer, Buffer::Packed { cap: 3, .. }));
+        assert_eq!(vec.len, 3);
 
         // Ask for room for one more element (this is what `extend_memcopy` does first).
         vec.ensure_capacity(0, 1);
@@ -918,9 +912,9 @@ mod test {
         src.pack(0);
 
         // Hold our own reference to the shared allocation so we can observe its refcount.
-        let shared = match &src.allocations[0] {
-            ComponentVec::Packed { raw, .. } => Rc::clone(raw),
-            ComponentVec::Loose { .. } => panic!("expected the archetype to be packed"),
+        let shared = match &src.allocations[0].buffer {
+            Buffer::Packed { raw, .. } => Rc::clone(raw),
+            Buffer::Loose { .. } => panic!("expected the archetype to be packed"),
         };
         assert_eq!(Rc::strong_count(&shared), 2); // the vec + us
 
