@@ -12,8 +12,10 @@ use crate::internals::{
     },
     storage::{
         archetype::{Archetype, ArchetypeIndex},
+        cast_view, cast_view_mut,
         component::{Component, ComponentTypeId},
-        next_component_version, ComponentSliceMut, ComponentStorage, Components,
+        next_component_version, view_as_shared, view_reborrow, ComponentSliceMut, ComponentStorage,
+        Components, SliceView, SliceViewMut,
     },
     subworld::ComponentAccess,
 };
@@ -143,7 +145,7 @@ impl<'a, 'i, T: Component> Iterator for WriteIter<'a, 'i, T> {
 #[doc(hidden)]
 pub struct WriteFetch<'a, T: Component> {
     version: &'a mut u64,
-    components: &'a mut [T],
+    components: SliceViewMut<'a, T>,
     next_version: u64,
 }
 
@@ -159,7 +161,7 @@ impl<'a, T: Component> From<ComponentSliceMut<'a, T>> for WriteFetch<'a, T> {
 
 impl<'a, T: Component> IntoIndexableIter for WriteFetch<'a, T> {
     type Item = &'a mut T;
-    type IntoIter = IndexedIter<&'a mut [T]>;
+    type IntoIter = IndexedIter<SliceViewMut<'a, T>>;
 
     fn into_indexable_iter(self) -> Self::IntoIter {
         IndexedIter::new(self.components)
@@ -176,7 +178,7 @@ impl<'a, T: Component> IntoIterator for WriteFetch<'a, T> {
 }
 
 impl<'a, T: Component> Fetch for WriteFetch<'a, T> {
-    type Data = &'a mut [T];
+    type Data = SliceViewMut<'a, T>;
 
     #[inline]
     fn into_components(self) -> Self::Data {
@@ -184,30 +186,20 @@ impl<'a, T: Component> Fetch for WriteFetch<'a, T> {
     }
 
     #[inline]
-    fn find<C: 'static>(&self) -> Option<&[C]> {
+    fn find<C: 'static>(&self) -> Option<SliceView<'_, C>> {
         if TypeId::of::<C>() == TypeId::of::<T>() {
             // safety: C and T are the same type
-            Some(unsafe {
-                std::slice::from_raw_parts(
-                    self.components.as_ptr().cast::<C>(),
-                    self.components.len(),
-                )
-            })
+            Some(unsafe { cast_view(&view_as_shared(&self.components)) })
         } else {
             None
         }
     }
 
     #[inline]
-    fn find_mut<C: 'static>(&mut self) -> Option<&mut [C]> {
+    fn find_mut<C: 'static>(&mut self) -> Option<SliceViewMut<'_, C>> {
         if TypeId::of::<C>() == TypeId::of::<T>() {
             // safety: C and T are the same type
-            Some(unsafe {
-                std::slice::from_raw_parts_mut(
-                    self.components.as_mut_ptr().cast::<C>(),
-                    self.components.len(),
-                )
-            })
+            Some(unsafe { cast_view_mut(view_reborrow(&mut self.components)) })
         } else {
             None
         }

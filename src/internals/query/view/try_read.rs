@@ -12,8 +12,9 @@ use crate::internals::{
     },
     storage::{
         archetype::{Archetype, ArchetypeIndex},
+        cast_view,
         component::{Component, ComponentTypeId},
-        ComponentSlice, ComponentStorage, Components,
+        ComponentSlice, ComponentStorage, Components, SliceView, SliceViewMut,
     },
     subworld::ComponentAccess,
 };
@@ -126,7 +127,7 @@ impl<'a, 'i, T: Component> Iterator for TryReadIter<'a, 'i, T> {
 pub enum Slice<'a, T: Component> {
     Occupied {
         version: &'a u64,
-        components: &'a [T],
+        components: SliceView<'a, T>,
     },
     Empty(usize),
 }
@@ -165,14 +166,14 @@ impl<'a, T: Component> IntoIterator for Slice<'a, T> {
 unsafe impl<'a, T: Component> ReadOnlyFetch for Slice<'a, T> {
     fn get_components(&self) -> Self::Data {
         match self {
-            Self::Occupied { components, .. } => Some(components),
+            Self::Occupied { components, .. } => Some(*components),
             Self::Empty(_) => None,
         }
     }
 }
 
 impl<'a, T: Component> Fetch for Slice<'a, T> {
-    type Data = Option<&'a [T]>;
+    type Data = Option<SliceView<'a, T>>;
 
     #[inline]
     fn into_components(self) -> Self::Data {
@@ -183,18 +184,11 @@ impl<'a, T: Component> Fetch for Slice<'a, T> {
     }
 
     #[inline]
-    fn find<C: 'static>(&self) -> Option<&[C]> {
+    fn find<C: 'static>(&self) -> Option<SliceView<'_, C>> {
         if TypeId::of::<C>() == TypeId::of::<T>() {
             match self {
-                Self::Occupied { components, .. } => {
-                    // safety: C and T are the same type
-                    Some(unsafe {
-                        std::slice::from_raw_parts(
-                            components.as_ptr().cast::<C>(),
-                            components.len(),
-                        )
-                    })
-                }
+                // safety: C and T are the same type
+                Self::Occupied { components, .. } => Some(unsafe { cast_view(components) }),
                 Self::Empty(_) => None,
             }
         } else {
@@ -203,7 +197,7 @@ impl<'a, T: Component> Fetch for Slice<'a, T> {
     }
 
     #[inline]
-    fn find_mut<C: 'static>(&mut self) -> Option<&mut [C]> {
+    fn find_mut<C: 'static>(&mut self) -> Option<SliceViewMut<'_, C>> {
         None
     }
 
@@ -225,7 +219,7 @@ impl<'a, T: Component> Fetch for Slice<'a, T> {
 
 #[doc(hidden)]
 pub enum Data<'a, T: Component> {
-    Occupied(&'a [T]),
+    Occupied(SliceView<'a, T>),
     Empty(usize),
 }
 

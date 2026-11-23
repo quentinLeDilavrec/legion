@@ -16,7 +16,7 @@ use crate::internals::{
     storage::{
         archetype::Archetype,
         component::{Component, ComponentTypeId},
-        Components,
+        Components, SliceView, SliceViewMut,
     },
     subworld::ComponentAccess,
 };
@@ -123,7 +123,8 @@ pub trait IntoIndexableIter {
 
 /// A type which holds onto a slice of entity data retrieved from a single archetype.
 pub trait Fetch: IntoIndexableIter + Send + Sync {
-    /// The inner data representation fetched from the archetype. Typically a slice reference.
+    /// The inner data representation fetched from the archetype. Typically a [`SliceView`]
+    /// (a slice reference, or a strided view with the `strided` feature).
     type Data;
 
     /// Converts the fetch into the retrieved component slices
@@ -131,11 +132,11 @@ pub trait Fetch: IntoIndexableIter + Send + Sync {
 
     /// Tries to find a slice of components, if this fetch contains the
     /// requested component type.
-    fn find<T: 'static>(&self) -> Option<&[T]>;
+    fn find<T: 'static>(&self) -> Option<SliceView<'_, T>>;
 
     /// Tries to find a mutable slice of components, if this fetch contains
     /// the requested component type.
-    fn find_mut<T: 'static>(&mut self) -> Option<&mut [T]>;
+    fn find_mut<T: 'static>(&mut self) -> Option<SliceViewMut<'_, T>>;
 
     /// Tries to find the component slice version of a component,
     /// if this fetch contains the requested component type.
@@ -332,7 +333,7 @@ macro_rules! impl_view_tuple {
             }
 
             #[inline]
-            fn find<Comp: 'static>(&self) -> Option<&[Comp]> {
+            fn find<Comp: 'static>(&self) -> Option<SliceView<'_, Comp>> {
                 #[allow(non_snake_case)]
                 let ($( $ty, )*) = &self.fetches;
                 let mut result = None;
@@ -343,7 +344,7 @@ macro_rules! impl_view_tuple {
             }
 
             #[inline]
-            fn find_mut<Comp: 'static>(&mut self) -> Option<&mut [Comp]> {
+            fn find_mut<Comp: 'static>(&mut self) -> Option<SliceViewMut<'_, Comp>> {
                 #[allow(non_snake_case)]
                 let ($( $ty, )*) = &mut self.fetches;
                 let mut result = None;

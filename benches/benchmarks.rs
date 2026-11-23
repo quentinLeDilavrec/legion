@@ -124,6 +124,45 @@ fn bench_iter_complex(c: &mut Criterion) {
     });
 }
 
+// The `for-each-*` benchmarks do the same work as `iter-simple` and `iter-complex`, but through
+// `for_each_mut`. Compare them when judging the `strided` feature: the stride arithmetic is only
+// removed when the compiler can prove the components are contiguous, which depends on what it
+// inlines into the loop. That varies between the two loop shapes, and even between builds with
+// different sets of benchmarks. Always compare runs of the same benchmark binary.
+fn bench_for_each_simple(c: &mut Criterion) {
+    c.bench_function("for-each-simple", |b| {
+        let mut world = setup(2000);
+        add_background_entities(&mut world, 10000);
+
+        let mut query = <(Read<Position>, Write<Rotation>)>::query();
+
+        b.iter(|| {
+            query.for_each_mut(&mut world, |(pos, rot)| {
+                rot.0 = pos.0;
+            });
+        });
+    });
+}
+
+fn bench_for_each_complex(c: &mut Criterion) {
+    c.bench_function("for-each-complex", |b| {
+        let mut world = setup(0);
+        add_background_entities(&mut world, 10000);
+
+        for _ in 0..200 {
+            world.extend((0..2000).map(|_| (Position(0.), Rotation(0.))));
+        }
+
+        let mut query = <(Read<Position>, Write<Rotation>)>::query().filter(!component::<A>());
+
+        b.iter(|| {
+            query.for_each_mut(&mut world, |(pos, rot)| {
+                rot.0 = pos.0;
+            });
+        });
+    });
+}
+
 fn bench_iter_chunks_simple(c: &mut Criterion) {
     c.bench_function("iter-chunks-simple", |b| {
         let mut world = setup(10000);
@@ -173,6 +212,8 @@ criterion_group!(
     bench_create_delete,
     bench_iter_simple,
     bench_iter_complex,
+    bench_for_each_simple,
+    bench_for_each_complex,
     bench_iter_chunks_simple,
     bench_iter_chunks_complex
 );

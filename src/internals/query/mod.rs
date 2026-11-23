@@ -11,6 +11,7 @@ use crate::internals::{
         archetype::{Archetype, ArchetypeIndex},
         component::Component,
         group::SubGroup,
+        SliceView, SliceViewMut,
     },
     world::{EntityStore, StorageAccessor, WorldId},
 };
@@ -473,7 +474,11 @@ impl<V: IntoView, F: EntityFilter> Query<V, F> {
 
     /// Returns an iterator which will yield all components which match the query.
     ///
-    /// Prefer `for_each_mut` as it yields better performance.
+    /// Prefer [`for_each_mut`](Self::for_each_mut) as it yields better performance.
+    ///
+    /// The `strided` feature makes loops over trivially cheap bodies slower, whichever way they
+    /// are written. See the `strided` entry in the [crate feature list](crate#feature-flags) and
+    /// the `iter-*` and `for-each-*` benchmarks in `benches/benchmarks.rs`.
     #[inline]
     pub fn iter_mut<'query, 'world: 'query, T: EntityStore>(
         &'query mut self,
@@ -496,8 +501,10 @@ impl<V: IntoView, F: EntityFilter> Query<V, F> {
 
     /// Returns an iterator which will yield all components which match the query.
     ///
-    /// Prefer `for_each` as it yields better performance.
+    /// Prefer [`for_each`](Self::for_each) as it yields better performance.
     /// Only usable with queries whose views are read-only.
+    ///
+    /// See [`iter_mut`](Self::iter_mut) for a note on the `strided` feature.
     #[inline]
     pub fn iter<'query, 'world: 'query, T: EntityStore>(
         &'query mut self,
@@ -752,14 +759,14 @@ impl<'a, F: Fetch> ChunkView<'a, F> {
     /// Returns a slice of components.
     ///
     /// May return `None` if the chunk's view does not declare access to the component type.
-    pub fn component_slice<T: Component>(&self) -> Option<&[T]> {
+    pub fn component_slice<T: Component>(&self) -> Option<SliceView<'_, T>> {
         self.fetch.find::<T>()
     }
 
     /// Returns a mutable slice of components.
     ///
     /// May return `None` if the chunk's view does not declare access to the component type.
-    pub fn component_slice_mut<T: Component>(&mut self) -> Option<&mut [T]> {
+    pub fn component_slice_mut<T: Component>(&mut self) -> Option<SliceViewMut<'_, T>> {
         self.fetch.find_mut::<T>()
     }
 
@@ -774,10 +781,16 @@ impl<'a, F: Fetch> ChunkView<'a, F> {
     /// # struct C;
     /// # struct D;
     /// # let mut world = World::default();
+    /// # use legion::storage::{SliceView, SliceViewMut};
     /// let mut query = <(Entity, Read<A>, Write<B>, TryRead<C>, TryWrite<D>)>::query();
     /// for chunk in query.iter_chunks_mut(&mut world) {
-    ///     let slices: (&[Entity], &[A], &mut [B], Option<&[C]>, Option<&mut [D]>) =
-    ///         chunk.into_components();
+    ///     let slices: (
+    ///         SliceView<Entity>,
+    ///         SliceView<A>,
+    ///         SliceViewMut<B>,
+    ///         Option<SliceView<C>>,
+    ///         Option<SliceViewMut<D>>,
+    ///     ) = chunk.into_components();
     /// }
     /// ```
     pub fn into_components(self) -> F::Data {
@@ -795,9 +808,11 @@ impl<'a, F: Fetch> ChunkView<'a, F> {
     /// # struct A;
     /// # struct B;
     /// # let mut world = World::default();
+    /// # use legion::storage::SliceView;
     /// let mut query = <(Entity, Read<A>, TryRead<B>)>::query();
     /// for chunk in query.iter_chunks_mut(&mut world) {
-    ///     let slices: (&[Entity], &[A], Option<&[B]>) = chunk.get_components();
+    ///     let slices: (SliceView<Entity>, SliceView<A>, Option<SliceView<B>>) =
+    ///         chunk.get_components();
     /// }
     /// ```
     pub fn get_components(&self) -> F::Data
@@ -1047,7 +1062,10 @@ mod test {
         view::{read::Read, write::Write},
         IntoQuery, QueryResult,
     };
-    use crate::internals::{storage::archetype::ArchetypeIndex, world::World};
+    use crate::internals::{
+        storage::{archetype::ArchetypeIndex, SliceView},
+        world::World,
+    };
 
     // These tests only compile if component references are bound to the world's lifetime and
     // not to the query or iterator that produced them. This is the property the separate
@@ -1070,7 +1088,7 @@ mod test {
         let mut world = World::default();
         world.extend(vec![(1usize, true), (2usize, false)]);
 
-        let chunks: Vec<&[usize]> = {
+        let chunks: Vec<SliceView<usize>> = {
             let mut query = <&usize>::query();
             query
                 .iter_chunks(&world)

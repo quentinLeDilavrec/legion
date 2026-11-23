@@ -9,7 +9,7 @@ use legion::internals::storage::{
     archetype::{Archetype, ArchetypeIndex, EntityLayout},
     component::{Component, ComponentTypeId},
     index::SearchIndex,
-    ComponentSlice, ComponentStorage, Components,
+    ComponentStorage, Components,
 };
 
 use crate::{
@@ -335,7 +335,7 @@ impl AppendWorld {
     /// Returns the entity's `T`, if the entity exists and has one.
     pub fn get<T: Component>(&self, id: AppendId) -> Option<&T> {
         let storage = self.components.get_downcast::<T>()?;
-        storage.get(id.archetype())?.into_slice().get(id.index())
+        storage.get(id.archetype())?.into_get(id.index())
     }
 
     /// Returns the entity's `T` mutably.
@@ -351,8 +351,7 @@ impl AppendWorld {
         // Safety: `&mut self` gives exclusive access to every storage.
         unsafe { storage.get_mut(id.archetype()) }
             .ok_or(MutError::Missing)?
-            .into_slice()
-            .get_mut(id.index())
+            .into_get_mut(id.index())
             .ok_or(MutError::Missing)
     }
 
@@ -361,11 +360,10 @@ impl AppendWorld {
         let storage = self.components.get_downcast::<T>();
         self.archetypes.iter().flat_map(move |archetype| {
             let index = archetype.index();
-            let slice = storage
+            storage
                 .and_then(|storage| storage.get(index))
-                .map_or(&[][..], ComponentSlice::into_slice);
-            slice
-                .iter()
+                .into_iter()
+                .flatten()
                 .enumerate()
                 .map(move |(i, value)| (AppendId::new(index, i), value))
         })
@@ -404,7 +402,7 @@ impl AppendWorld {
             let (Some(a), Some(b)) = (reads.get(index), unsafe { writes.get_mut(index) }) else {
                 continue;
             };
-            for (i, (a, b)) in a.into_slice().iter().zip(b.into_slice()).enumerate() {
+            for (i, (a, b)) in a.into_iter().zip(b).enumerate() {
                 f(AppendId::new(index, i), a, b);
             }
         }

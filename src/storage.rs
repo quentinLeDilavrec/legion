@@ -79,6 +79,8 @@
 // Needed by custom `ComponentStorage` implementations, but not meant to be part of the documented API.
 #[doc(hidden)]
 pub use crate::internals::storage::next_component_version;
+#[cfg(feature = "strided")]
+pub use crate::internals::storage::{Strided, StridedMut};
 pub use crate::internals::{
     cons::{ConsAppend, ConsFlatten},
     hash::{ComponentTypeIdHasher, U64Hasher},
@@ -92,8 +94,8 @@ pub use crate::internals::{
         group::{Group, GroupDef, GroupSource},
         index::SearchIndex,
         packed::PackedStorage,
-        ComponentIndex, ComponentMeta, ComponentSlice, ComponentSliceMut, ComponentStorage,
-        Components, Epoch, MultiMut, PackOptions, PackableStorage, UnknownComponentStorage,
-        Version,
+        view_from_raw_parts, view_from_raw_parts_mut, ComponentIndex, ComponentMeta,
+        ComponentSlice, ComponentSliceMut, ComponentStorage, Components, Epoch, MultiMut,
+        PackOptions, PackableStorage, SliceView, SliceViewMut, UnknownComponentStorage, Version,
     },
 };

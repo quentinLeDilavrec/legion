@@ -65,6 +65,13 @@ extended-tuple-impls = []
 # Unstable: items there may change or disappear in any release.
 internals = []
 serialize = ["serde", "erased-serde", "uuid/serde", "scoped-tls-hkt"]
+# Component slices become strided views (`Strided` and `StridedMut`) instead of native slices:
+# `ComponentSlice`, `ComponentSliceMut`, `Fetch::find`, `ChunkView::component_slice` and friends no
+# longer expose `&[T]` or `&mut [T]`, so storages may lay components out with any stride.
+# Changes the public API. Loops with a trivially cheap body can be several times slower; see the
+# feature list in the crate docs and the `iter-*` / `for-each-*` benchmarks.
+# Costs depend on what the compiler inlines, so measure your own queries.
+strided = []
 
 codegen = ["legion_codegen"]
 wasm-bindgen = ["uuid/js"]
@@ -127,6 +134,10 @@ required-features = ["internals"]
 [[test]]
 name = "internals_events"
 required-features = ["internals", "events"]
+
+[[test]]
+name = "strided"
+required-features = ["strided", "internals"]
 
 [[test]]
 name = "systems_par_for_each"

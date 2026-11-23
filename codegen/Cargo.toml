@@ -9,7 +9,7 @@ categories = ["game-engines", "data-structures"]
 readme = "readme.md"
 license = "MIT"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.86"
 
 [lints]
 workspace = true

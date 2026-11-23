@@ -88,7 +88,7 @@ impl<'a> EntryRef<'a> {
         self.components
             .get_downcast::<T>()
             .and_then(move |storage| storage.get(archetype))
-            .and_then(move |slice| slice.into_slice().get(component.0))
+            .and_then(move |slice| slice.into_get(component.0))
             .ok_or_else(|| {
                 ComponentError::NotFound {
                     component_type,
@@ -118,7 +118,7 @@ impl<'a> EntryRef<'a> {
         self.components
             .get_downcast::<T>()
             .and_then(move |storage| unsafe { storage.get_mut(archetype) })
-            .and_then(move |slice| slice.into_slice().get_mut(component.0))
+            .and_then(move |slice| slice.into_get_mut(component.0))
             .ok_or_else(|| {
                 ComponentError::NotFound {
                     component_type,
@@ -142,7 +142,7 @@ impl<'a> EntryRef<'a> {
         self.components
             .get_downcast::<T>()
             .and_then(move |storage| storage.get(archetype))
-            .and_then(move |slice| slice.into_slice().get(component.0))
+            .and_then(move |slice| slice.into_get(component.0))
             .ok_or_else(|| {
                 ComponentError::NotFound {
                     component_type,
@@ -171,7 +171,7 @@ impl<'a> EntryRef<'a> {
         self.components
             .get_downcast::<T>()
             .and_then(move |storage| unsafe { storage.get_mut(archetype) })
-            .and_then(move |slice| slice.into_slice().get_mut(component.0))
+            .and_then(move |slice| slice.into_get_mut(component.0))
             .ok_or_else(|| {
                 ComponentError::NotFound {
                     component_type,
@@ -229,7 +229,7 @@ impl<'a> EntryMut<'a> {
         self.components
             .get_downcast::<T>()
             .and_then(move |storage| storage.get(archetype))
-            .and_then(move |slice| slice.into_slice().get(component.0))
+            .and_then(move |slice| slice.into_get(component.0))
             .ok_or_else(|| {
                 ComponentError::NotFound {
                     component_type,
@@ -259,7 +259,7 @@ impl<'a> EntryMut<'a> {
         self.components
             .get_downcast::<T>()
             .and_then(move |storage| unsafe { storage.get_mut(archetype) })
-            .and_then(move |slice| slice.into_slice().get_mut(component.0))
+            .and_then(move |slice| slice.into_get_mut(component.0))
             .ok_or_else(|| {
                 ComponentError::NotFound {
                     component_type,
@@ -293,7 +293,7 @@ impl<'a> EntryMut<'a> {
         self.components
             .get_downcast::<T>()
             .and_then(move |storage| storage.get(archetype))
-            .and_then(move |slice| slice.into_slice().get(component.0))
+            .and_then(move |slice| slice.into_get(component.0))
             .ok_or_else(|| {
                 ComponentError::NotFound {
                     component_type,
@@ -324,7 +324,7 @@ impl<'a> EntryMut<'a> {
         self.components
             .get_downcast::<T>()
             .and_then(move |storage| unsafe { storage.get_mut(archetype) })
-            .and_then(move |slice| slice.into_slice().get_mut(component.0))
+            .and_then(move |slice| slice.into_get_mut(component.0))
             .ok_or_else(|| {
                 ComponentError::NotFound {
                     component_type,
@@ -370,7 +370,7 @@ impl<'a> Entry<'a> {
             .components()
             .get_downcast::<T>()
             .and_then(move |storage| storage.get(archetype))
-            .and_then(move |slice| slice.into_slice().get(component.0))
+            .and_then(move |slice| slice.into_get(component.0))
             .ok_or_else(|| {
                 ComponentError::NotFound {
                     component_type: ComponentTypeId::of::<T>(),
@@ -399,7 +399,7 @@ impl<'a> Entry<'a> {
             .components()
             .get_downcast::<T>()
             .and_then(move |storage| unsafe { storage.get_mut(archetype) })
-            .and_then(move |slice| slice.into_slice().get_mut(component.0))
+            .and_then(move |slice| slice.into_get_mut(component.0))
             .ok_or_else(|| {
                 ComponentError::NotFound {
                     component_type: ComponentTypeId::of::<T>(),
@@ -416,7 +416,7 @@ impl<'a> Entry<'a> {
             .components()
             .get_downcast::<T>()
             .and_then(move |storage| storage.get(archetype))
-            .and_then(move |slice| slice.into_slice().get(component.0))
+            .and_then(move |slice| slice.into_get(component.0))
             .ok_or_else(|| {
                 ComponentError::NotFound {
                     component_type: ComponentTypeId::of::<T>(),
@@ -444,7 +444,7 @@ impl<'a> Entry<'a> {
             .components()
             .get_downcast::<T>()
             .and_then(move |storage| unsafe { storage.get_mut(archetype) })
-            .and_then(move |slice| slice.into_slice().get_mut(component.0))
+            .and_then(move |slice| slice.into_get_mut(component.0))
             .ok_or_else(|| {
                 ComponentError::NotFound {
                     component_type: ComponentTypeId::of::<T>(),

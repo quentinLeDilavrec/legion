@@ -1064,8 +1064,25 @@ impl Duplicate {
                 let src = src.downcast_ref::<T::Storage>().unwrap();
                 let mut dst = dst.claim_components::<T>();
 
-                let src_slice = &src.get(src_arch.index()).unwrap().into_slice()[src_entities];
-                unsafe { dst.extend_memcopy(src_slice.as_ptr(), src_slice.len()) };
+                let src_slice = src.get(src_arch.index()).unwrap();
+                #[cfg(not(feature = "strided"))]
+                {
+                    let src_slice = &src_slice.into_slice()[src_entities];
+                    unsafe { dst.extend_memcopy(src_slice.as_ptr(), src_slice.len()) };
+                }
+                #[cfg(feature = "strided")]
+                {
+                    let view = src_slice.into_strided().subview(src_entities);
+                    if let Some(contiguous) = view.as_contiguous() {
+                        unsafe { dst.extend_memcopy(contiguous.as_ptr(), contiguous.len()) };
+                    } else {
+                        // `T` is `Copy`, so copying each component out is a plain memcopy.
+                        dst.ensure_capacity(view.len());
+                        for component in view {
+                            unsafe { dst.extend_memcopy(std::ptr::from_ref(component), 1) };
+                        }
+                    }
+                }
             },
         );
 
@@ -1101,9 +1118,17 @@ impl Duplicate {
                 let src = src.downcast_ref::<Source::Storage>().unwrap();
                 let mut dst = dst.claim_components::<Target>();
 
-                let src_slice = &src.get(src_arch.index()).unwrap().into_slice()[src_entities];
-                dst.ensure_capacity(src_slice.len());
-                for component in src_slice {
+                let src_slice = src.get(src_arch.index()).unwrap();
+                assert!(
+                    src_entities.end <= src_slice.len(),
+                    "entity range is out of bounds"
+                );
+                dst.ensure_capacity(src_entities.len());
+                let components = src_slice
+                    .into_iter()
+                    .skip(src_entities.start)
+                    .take(src_entities.len());
+                for component in components {
                     let component = convert(component);
 
                     unsafe {

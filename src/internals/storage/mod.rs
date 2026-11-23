@@ -3,6 +3,7 @@ use std::{
     collections::{HashMap, HashSet},
     hash::BuildHasherDefault,
     ops::{Deref, DerefMut, Index, IndexMut},
+    ptr::NonNull,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -10,6 +11,8 @@ use archetype::ArchetypeIndex;
 use component::{Component, ComponentTypeId};
 
 use crate::internals::hash::ComponentTypeIdHasher;
+#[cfg(feature = "strided")]
+pub use crate::internals::iter::strided::{Strided, StridedMut};
 
 pub mod archetype;
 pub mod component;
@@ -217,46 +220,230 @@ pub trait PackableStorage {
     fn fragmentation(&self) -> f32;
 }
 
-/// An accessor for a shared slice reference of components for a single archetype.
+/// The type through which the components of one archetype are read.
+///
+/// This is `&[T]`, or a `Strided` view if the `strided` feature is enabled. Code which should
+/// build with either should stick to what they have in common: indexing, [`IntoIterator`],
+/// `len`, and the helpers on [`ComponentSlice`].
+#[cfg(not(feature = "strided"))]
+pub type SliceView<'a, T> = &'a [T];
+
+/// The type through which the components of one archetype are read.
+///
+/// This is `&[T]`, or a `Strided` view if the `strided` feature is enabled. Code which should
+/// build with either should stick to what they have in common: indexing, [`IntoIterator`],
+/// `len`, and the helpers on [`ComponentSlice`].
+#[cfg(feature = "strided")]
+pub type SliceView<'a, T> = Strided<'a, T>;
+
+/// The type through which the components of one archetype are written.
+///
+/// This is `&mut [T]`, or a `StridedMut` view if the `strided` feature is enabled.
+#[cfg(not(feature = "strided"))]
+pub type SliceViewMut<'a, T> = &'a mut [T];
+
+/// The type through which the components of one archetype are written.
+///
+/// This is `&mut [T]`, or a `StridedMut` view if the `strided` feature is enabled.
+#[cfg(feature = "strided")]
+pub type SliceViewMut<'a, T> = StridedMut<'a, T>;
+
+/// Builds a [`SliceView`] of `len` consecutive components.
+///
+/// This is how a [`ComponentStorage`] whose components are contiguous creates the view it hands
+/// out. With the `strided` feature the view's stride is `size_of::<T>()`.
+///
+/// # Safety
+/// For the lifetime `'a`, `ptr` must be valid for reads of `len` consecutive, initialised and
+/// aligned `T`s, and none of them may be mutated.
+pub unsafe fn view_from_raw_parts<'a, T>(ptr: NonNull<T>, len: usize) -> SliceView<'a, T> {
+    #[cfg(not(feature = "strided"))]
+    {
+        unsafe { std::slice::from_raw_parts(ptr.as_ptr(), len) }
+    }
+    #[cfg(feature = "strided")]
+    {
+        unsafe { Strided::from_raw_parts(ptr, len, size_of::<T>()) }
+    }
+}
+
+/// Builds a [`SliceViewMut`] of `len` consecutive components.
+///
+/// This is how a [`ComponentStorage`] whose components are contiguous creates the view it hands
+/// out. With the `strided` feature the view's stride is `size_of::<T>()`.
+///
+/// # Safety
+/// For the lifetime `'a`, `ptr` must be valid for reads and writes of `len` consecutive,
+/// initialised and aligned `T`s, and nothing else may access them.
+pub unsafe fn view_from_raw_parts_mut<'a, T>(ptr: NonNull<T>, len: usize) -> SliceViewMut<'a, T> {
+    #[cfg(not(feature = "strided"))]
+    {
+        unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), len) }
+    }
+    #[cfg(feature = "strided")]
+    {
+        unsafe { StridedMut::from_raw_parts(ptr, len, size_of::<T>()) }
+    }
+}
+
+/// Views a native slice, for data which is not owned by a [`ComponentStorage`] (e.g. entities).
+pub(crate) fn view_from_slice<T>(slice: &[T]) -> SliceView<'_, T> {
+    #[cfg(not(feature = "strided"))]
+    {
+        slice
+    }
+    #[cfg(feature = "strided")]
+    {
+        Strided::from_slice(slice)
+    }
+}
+
+/// Reinterprets a view as a view of `C`.
+///
+/// # Safety
+/// `C` must be the same type as `T`.
+pub(crate) unsafe fn cast_view<'a, T, C>(view: &SliceView<'a, T>) -> SliceView<'a, C> {
+    #[cfg(not(feature = "strided"))]
+    {
+        unsafe { std::slice::from_raw_parts(view.as_ptr().cast::<C>(), view.len()) }
+    }
+    #[cfg(feature = "strided")]
+    {
+        unsafe { (*view).cast::<C>() }
+    }
+}
+
+/// Reinterprets a mutable view as a view of `C`.
+///
+/// # Safety
+/// `C` must be the same type as `T`.
+pub(crate) unsafe fn cast_view_mut<'a, T, C>(view: SliceViewMut<'a, T>) -> SliceViewMut<'a, C> {
+    #[cfg(not(feature = "strided"))]
+    {
+        unsafe { std::slice::from_raw_parts_mut(view.as_mut_ptr().cast::<C>(), view.len()) }
+    }
+    #[cfg(feature = "strided")]
+    {
+        unsafe { view.cast::<C>() }
+    }
+}
+
+/// Borrows a mutable view as a shared one.
+pub(crate) fn view_as_shared<'s, T>(view: &'s SliceViewMut<'_, T>) -> SliceView<'s, T> {
+    #[cfg(not(feature = "strided"))]
+    {
+        view
+    }
+    #[cfg(feature = "strided")]
+    {
+        view.as_shared()
+    }
+}
+
+/// Reborrows a mutable view for a shorter lifetime.
+pub(crate) fn view_reborrow<'s, T>(view: &'s mut SliceViewMut<'_, T>) -> SliceViewMut<'s, T> {
+    #[cfg(not(feature = "strided"))]
+    {
+        view
+    }
+    #[cfg(feature = "strided")]
+    {
+        view.reborrow()
+    }
+}
+
+/// An accessor for a shared view of the components of a single archetype.
+///
+/// The view is a native slice, unless the `strided` feature is enabled. In that case it is a
+/// `Strided` view, and this type derefs to nothing: use `into_strided`,
+/// `get`, `iter` and `len` instead.
 pub struct ComponentSlice<'a, T> {
-    pub(crate) components: &'a [T],
+    pub(crate) components: SliceView<'a, T>,
     pub(crate) version: &'a Version,
 }
 
 impl<'a, T> ComponentSlice<'a, T> {
-    /// Constructs an accessor for a shared slice of components.
+    /// Constructs an accessor for a shared view of components.
     ///
     /// This is what a [`ComponentStorage`] implementation returns from [`ComponentStorage::get`]
     /// and its iterators.
     ///
-    /// - `components` is the archetype's component slice.
+    /// - `components` is the archetype's component view.
     /// - `version` is the slice's change-detection version. Shared access only reads it; it is
     ///   the storage's job to assign a fresh one (see `next_component_version`) whenever the
     ///   slice is written to.
-    pub fn new(components: &'a [T], version: &'a Version) -> Self {
+    pub fn new(components: SliceView<'a, T>, version: &'a Version) -> Self {
         Self {
             components,
             version,
         }
     }
 
+    /// Consumes the accessor and returns a reference to the component at `index`, or `None` if
+    /// there is no such component.
+    pub fn into_get(self, index: usize) -> Option<&'a T> {
+        self.components.get(index)
+    }
+}
+
+#[cfg(not(feature = "strided"))]
+impl<'a, T> ComponentSlice<'a, T> {
     /// Converts this slice into its inner value.
     pub fn into_slice(self) -> &'a [T] {
         self.components
     }
 }
 
+#[cfg(feature = "strided")]
+impl<'a, T> ComponentSlice<'a, T> {
+    /// Converts this accessor into its inner strided view.
+    pub fn into_strided(self) -> Strided<'a, T> {
+        self.components
+    }
+
+    /// The number of components.
+    pub fn len(&self) -> usize {
+        self.components.len()
+    }
+
+    /// Returns `true` if there are no components.
+    pub fn is_empty(&self) -> bool {
+        self.components.is_empty()
+    }
+
+    /// Returns a reference to the component at `index`, or `None` if it is out of bounds.
+    pub fn get(&self, index: usize) -> Option<&T> {
+        self.components.get(index)
+    }
+
+    /// Returns an iterator over the components.
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.components.iter()
+    }
+}
+
+#[cfg(not(feature = "strided"))]
 impl<'a, T> From<ComponentSlice<'a, T>> for &'a [T] {
     fn from(slice: ComponentSlice<'a, T>) -> Self {
         slice.components
     }
 }
 
+#[cfg(not(feature = "strided"))]
 impl<'a, T> Deref for ComponentSlice<'a, T> {
     type Target = [T];
 
     fn deref(&self) -> &Self::Target {
         self.components
+    }
+}
+
+impl<'a, T> IntoIterator for ComponentSlice<'a, T> {
+    type Item = &'a T;
+    type IntoIter = <SliceView<'a, T> as IntoIterator>::IntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        IntoIterator::into_iter(self.components)
     }
 }
 
@@ -267,31 +454,55 @@ impl<'a, T> Index<ComponentIndex> for ComponentSlice<'a, T> {
     }
 }
 
-/// An accessor for a mutable slice reference of components for a single archetype.
+/// An accessor for a mutable view of the components of a single archetype.
+///
+/// The view is a native slice, unless the `strided` feature is enabled. In that case it is a
+/// `StridedMut` view, and this type derefs to nothing: use
+/// `into_strided`, `get`, `iter` and `len` instead.
 pub struct ComponentSliceMut<'a, T> {
     // todo would be better if these were private and we controlled version increments more centrally
-    pub(crate) components: &'a mut [T],
+    pub(crate) components: SliceViewMut<'a, T>,
     pub(crate) version: &'a mut Version,
 }
 
 impl<'a, T> ComponentSliceMut<'a, T> {
-    /// Constructs an accessor for a mutable slice of components.
+    /// Constructs an accessor for a mutable view of components.
     ///
     /// This is what a [`ComponentStorage`] implementation returns from
     /// [`ComponentStorage::get_mut`] and its mutable iterators.
     ///
-    /// - `components` is the archetype's component slice.
+    /// - `components` is the archetype's component view.
     /// - `version` is the slice's change-detection version. It is overwritten with a fresh
-    ///   version (see `next_component_version`) when the accessor is converted with
-    ///   [`into_slice`](Self::into_slice). Writing through `IndexMut` does not bump it, so a
-    ///   storage that hands out this type for such accesses must bump the version itself.
-    pub fn new(components: &'a mut [T], version: &'a mut Version) -> Self {
+    ///   version (see `next_component_version`) when the accessor is consumed (`into_slice`,
+    ///   `into_strided`, `into_get_mut` or `into_iter`). Writing through `IndexMut` does not
+    ///   bump it, so a storage that hands out this type for such accesses must bump the version
+    ///   itself.
+    pub fn new(components: SliceViewMut<'a, T>, version: &'a mut Version) -> Self {
         Self {
             components,
             version,
         }
     }
 
+    /// Consumes the accessor and returns a mutable reference to the component at `index`, or
+    /// `None` if there is no such component.
+    /// This increments the slice's version.
+    pub fn into_get_mut(self, index: usize) -> Option<&'a mut T> {
+        *self.version = next_component_version();
+        let components = self.components;
+        #[cfg(not(feature = "strided"))]
+        {
+            components.get_mut(index)
+        }
+        #[cfg(feature = "strided")]
+        {
+            components.into_get_mut(index)
+        }
+    }
+}
+
+#[cfg(not(feature = "strided"))]
+impl<'a, T> ComponentSliceMut<'a, T> {
     /// Converts this slice into its inner value.
     /// This increments the slice's version.
     pub fn into_slice(self) -> &'a mut [T] {
@@ -300,11 +511,53 @@ impl<'a, T> ComponentSliceMut<'a, T> {
     }
 }
 
+#[cfg(feature = "strided")]
+impl<'a, T> ComponentSliceMut<'a, T> {
+    /// Converts this accessor into its inner strided view.
+    /// This increments the slice's version.
+    pub fn into_strided(self) -> StridedMut<'a, T> {
+        *self.version = next_component_version();
+        self.components
+    }
+
+    /// The number of components.
+    pub fn len(&self) -> usize {
+        self.components.len()
+    }
+
+    /// Returns `true` if there are no components.
+    pub fn is_empty(&self) -> bool {
+        self.components.is_empty()
+    }
+
+    /// Returns a reference to the component at `index`, or `None` if it is out of bounds.
+    pub fn get(&self, index: usize) -> Option<&T> {
+        self.components.get(index)
+    }
+
+    /// Returns an iterator over the components.
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.components.iter()
+    }
+}
+
+#[cfg(not(feature = "strided"))]
 impl<'a, T> Deref for ComponentSliceMut<'a, T> {
     type Target = [T];
 
     fn deref(&self) -> &Self::Target {
         self.components
+    }
+}
+
+impl<'a, T> IntoIterator for ComponentSliceMut<'a, T> {
+    type Item = &'a mut T;
+    type IntoIter = <SliceViewMut<'a, T> as IntoIterator>::IntoIter;
+
+    /// This increments the slice's version.
+    fn into_iter(self) -> Self::IntoIter {
+        *self.version = next_component_version();
+        IntoIterator::into_iter(self.components)
     }
 }
 

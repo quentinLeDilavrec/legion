@@ -12,8 +12,9 @@ use crate::internals::{
     },
     storage::{
         archetype::{Archetype, ArchetypeIndex},
+        cast_view,
         component::{Component, ComponentTypeId},
-        ComponentSlice, ComponentStorage, Components,
+        ComponentSlice, ComponentStorage, Components, SliceView, SliceViewMut,
     },
     subworld::ComponentAccess,
 };
@@ -144,7 +145,7 @@ impl<'a, 'i, T: Component> Iterator for ReadIter<'a, 'i, T> {
 #[doc(hidden)]
 pub struct ReadFetch<'a, T: Component> {
     version: &'a u64,
-    components: &'a [T],
+    components: SliceView<'a, T>,
 }
 
 impl<'a, T: Component> From<ComponentSlice<'a, T>> for ReadFetch<'a, T> {
@@ -158,7 +159,7 @@ impl<'a, T: Component> From<ComponentSlice<'a, T>> for ReadFetch<'a, T> {
 
 impl<'a, T: Component> IntoIndexableIter for ReadFetch<'a, T> {
     type Item = &'a T;
-    type IntoIter = IndexedIter<&'a [T]>;
+    type IntoIter = IndexedIter<SliceView<'a, T>>;
 
     fn into_indexable_iter(self) -> Self::IntoIter {
         IndexedIter::new(self.components)
@@ -182,7 +183,7 @@ unsafe impl<'a, T: Component> ReadOnlyFetch for ReadFetch<'a, T> {
 }
 
 impl<'a, T: Component> Fetch for ReadFetch<'a, T> {
-    type Data = &'a [T];
+    type Data = SliceView<'a, T>;
 
     #[inline]
     fn into_components(self) -> Self::Data {
@@ -190,22 +191,17 @@ impl<'a, T: Component> Fetch for ReadFetch<'a, T> {
     }
 
     #[inline]
-    fn find<C: 'static>(&self) -> Option<&[C]> {
+    fn find<C: 'static>(&self) -> Option<SliceView<'_, C>> {
         if TypeId::of::<C>() == TypeId::of::<T>() {
             // safety: C and T are the same type
-            Some(unsafe {
-                std::slice::from_raw_parts(
-                    self.components.as_ptr().cast::<C>(),
-                    self.components.len(),
-                )
-            })
+            Some(unsafe { cast_view(&self.components) })
         } else {
             None
         }
     }
 
     #[inline]
-    fn find_mut<C: 'static>(&mut self) -> Option<&mut [C]> {
+    fn find_mut<C: 'static>(&mut self) -> Option<SliceViewMut<'_, C>> {
         None
     }
 

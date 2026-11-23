@@ -1,12 +1,15 @@
 //! Smoke test for the `internals` feature: uses legion's building blocks the way a crate
 //! building its own ECS would, going only through `legion::internals`.
 
+use std::ptr::NonNull;
+
 use legion::internals::{
     entity::{Allocate, EntityLocation, LocationMap},
     storage::{
         archetype::ArchetypeIndex, component::ComponentTypeId, component_set::ComponentSet,
         index::SearchIndex, next_component_version, packed::PackedStorage, raw_alloc::RawAlloc,
-        ComponentIndex, ComponentMeta, ComponentSlice, ComponentStorage, UnknownComponentStorage,
+        view_from_raw_parts, ComponentIndex, ComponentMeta, ComponentSlice, ComponentStorage,
+        UnknownComponentStorage,
     },
 };
 
@@ -42,10 +45,18 @@ fn use_a_component_storage_directly() {
     let values = [1u32, 2, 3];
     unsafe { storage.extend_memcopy(archetype, values.as_ptr(), values.len()) };
 
-    assert_eq!(storage.get(archetype).unwrap().into_slice(), &[1, 2, 3]);
+    let read = |storage: &PackedStorage<u32>| -> Vec<u32> {
+        storage
+            .get(archetype)
+            .unwrap()
+            .into_iter()
+            .copied()
+            .collect()
+    };
+    assert_eq!(read(&storage), [1, 2, 3]);
 
     storage.swap_remove(archetype, ComponentIndex::new(0));
-    assert_eq!(storage.get(archetype).unwrap().into_slice(), &[3, 2]);
+    assert_eq!(read(&storage), [3, 2]);
 }
 
 #[test]
@@ -55,8 +66,10 @@ fn custom_storages_can_build_slices_and_versions() {
     let version = next_component_version();
     assert!(next_component_version() > version);
 
-    let slice = ComponentSlice::new(&data, &version);
-    assert_eq!(slice.into_slice(), &data);
+    // Safety: `data` outlives the view and is not mutated.
+    let view = unsafe { view_from_raw_parts(NonNull::from(&data).cast::<u8>(), data.len()) };
+    let slice = ComponentSlice::new(view, &version);
+    assert_eq!(slice.into_iter().copied().collect::<Vec<_>>(), data);
 }
 
 #[test]

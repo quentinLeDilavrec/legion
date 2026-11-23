@@ -12,8 +12,10 @@ use crate::internals::{
     },
     storage::{
         archetype::{Archetype, ArchetypeIndex},
+        cast_view, cast_view_mut,
         component::{Component, ComponentTypeId},
-        next_component_version, ComponentSliceMut, ComponentStorage, Components,
+        next_component_version, view_as_shared, view_reborrow, ComponentSliceMut, ComponentStorage,
+        Components, SliceView, SliceViewMut,
     },
     subworld::ComponentAccess,
 };
@@ -125,7 +127,7 @@ impl<'a, 'i, T: Component> Iterator for TryWriteIter<'a, 'i, T> {
 pub enum Slice<'a, T: Component> {
     Occupied {
         version: &'a mut u64,
-        components: &'a mut [T],
+        components: SliceViewMut<'a, T>,
         next_version: u64,
     },
     Empty(usize),
@@ -164,7 +166,7 @@ impl<'a, T: Component> IntoIterator for Slice<'a, T> {
 }
 
 impl<'a, T: Component> Fetch for Slice<'a, T> {
-    type Data = Option<&'a mut [T]>;
+    type Data = Option<SliceViewMut<'a, T>>;
 
     #[inline]
     fn into_components(self) -> Self::Data {
@@ -175,17 +177,12 @@ impl<'a, T: Component> Fetch for Slice<'a, T> {
     }
 
     #[inline]
-    fn find<C: 'static>(&self) -> Option<&[C]> {
+    fn find<C: 'static>(&self) -> Option<SliceView<'_, C>> {
         if TypeId::of::<C>() == TypeId::of::<T>() {
             match self {
                 Self::Occupied { components, .. } => {
                     // safety: C and T are the same type
-                    Some(unsafe {
-                        std::slice::from_raw_parts(
-                            components.as_ptr().cast::<C>(),
-                            components.len(),
-                        )
-                    })
+                    Some(unsafe { cast_view(&view_as_shared(components)) })
                 }
                 Self::Empty(_) => None,
             }
@@ -195,17 +192,12 @@ impl<'a, T: Component> Fetch for Slice<'a, T> {
     }
 
     #[inline]
-    fn find_mut<C: 'static>(&mut self) -> Option<&mut [C]> {
+    fn find_mut<C: 'static>(&mut self) -> Option<SliceViewMut<'_, C>> {
         if TypeId::of::<C>() == TypeId::of::<T>() {
             match self {
                 Self::Occupied { components, .. } => {
                     // safety: C and T are the same type
-                    Some(unsafe {
-                        std::slice::from_raw_parts_mut(
-                            components.as_mut_ptr().cast::<C>(),
-                            components.len(),
-                        )
-                    })
+                    Some(unsafe { cast_view_mut(view_reborrow(components)) })
                 }
                 Self::Empty(_) => None,
             }
@@ -241,7 +233,7 @@ impl<'a, T: Component> Fetch for Slice<'a, T> {
 
 #[doc(hidden)]
 pub enum Data<'a, T: Component> {
-    Occupied(&'a mut [T]),
+    Occupied(SliceViewMut<'a, T>),
     Empty(usize),
 }
 
@@ -268,7 +260,7 @@ unsafe impl<'a, T: Component> TrustedRandomAccess for Data<'a, T> {
     fn split_at(self, index: usize) -> (Self, Self) {
         match self {
             Self::Occupied(slice) => {
-                let (left, right) = slice.split_at_mut(index);
+                let (left, right) = TrustedRandomAccess::split_at(slice, index);
                 (Self::Occupied(left), Self::Occupied(right))
             }
             Self::Empty(count) => (Self::Empty(index), Self::Empty(count - index)),

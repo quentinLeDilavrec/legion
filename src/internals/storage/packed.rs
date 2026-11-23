@@ -12,8 +12,8 @@ use std::{
 
 use super::{
     archetype::ArchetypeIndex, component::Component, next_component_version, raw_alloc::RawAlloc,
-    ComponentIndex, ComponentMeta, ComponentSlice, ComponentSliceMut, ComponentStorage, Epoch,
-    PackableStorage, UnknownComponentStorage,
+    view_from_raw_parts, view_from_raw_parts_mut, ComponentIndex, ComponentMeta, ComponentSlice,
+    ComponentSliceMut, ComponentStorage, Epoch, PackableStorage, UnknownComponentStorage,
 };
 
 /// The memory backing a [`ComponentVec`]. A buffer only owns memory, never the elements stored in
@@ -508,7 +508,7 @@ impl<T: Component> ComponentStorage<T> for PackedStorage<T> {
     fn get(&self, ArchetypeIndex(archetype): ArchetypeIndex) -> Option<ComponentSlice<'_, T>> {
         let slice_index = *self.index.get(archetype as usize)?;
         let (ptr, len) = self.slices.get(slice_index)?;
-        let slice = unsafe { std::slice::from_raw_parts(ptr.as_ptr(), *len) };
+        let slice = unsafe { view_from_raw_parts(*ptr, *len) };
         let version = unsafe { &*self.versions.get_unchecked(slice_index).get() };
         Some(ComponentSlice::new(slice, version))
     }
@@ -519,7 +519,7 @@ impl<T: Component> ComponentStorage<T> for PackedStorage<T> {
     ) -> Option<ComponentSliceMut<'_, T>> {
         let slice_index = *self.index.get(archetype as usize)?;
         let (ptr, len) = self.slices.get(slice_index)?;
-        let slice = unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), *len) };
+        let slice = unsafe { view_from_raw_parts_mut(*ptr, *len) };
         let version = unsafe { &mut *self.versions.get_unchecked(slice_index).get() };
         Some(ComponentSliceMut::new(slice, version))
     }
@@ -556,7 +556,7 @@ impl<'a, T> Iterator for ComponentIter<'a, T> {
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         self.slices.next().map(|((ptr, len), version)| {
-            let slice = unsafe { std::slice::from_raw_parts(ptr.as_ptr(), *len) };
+            let slice = unsafe { view_from_raw_parts(*ptr, *len) };
             let version = unsafe { &*version.get() };
             ComponentSlice::new(slice, version)
         })
@@ -575,7 +575,7 @@ impl<'a, T> Iterator for ComponentIterMut<'a, T> {
     fn next(&mut self) -> Option<Self::Item> {
         self.slices.next().map(|((ptr, len), version)| {
             // safety: we know each slice is disjoint
-            let slice = unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), *len) };
+            let slice = unsafe { view_from_raw_parts_mut(*ptr, *len) };
             let version = unsafe { &mut *version.get() };
             ComponentSliceMut::new(slice, version)
         })
@@ -585,6 +585,10 @@ impl<'a, T> Iterator for ComponentIterMut<'a, T> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    fn collect<T: Copy>(slice: ComponentSliceMut<'_, T>) -> Vec<T> {
+        slice.into_iter().map(|x| *x).collect()
+    }
 
     #[test]
     fn create_storage() {
@@ -620,7 +624,7 @@ mod test {
             std::mem::forget(components);
 
             let slice = storage.get_mut(ArchetypeIndex(0)).unwrap();
-            assert_eq!(slice.into_slice(), &[1usize, 2usize, 3usize]);
+            assert_eq!(collect(slice), [1usize, 2usize, 3usize]);
         }
     }
 
@@ -636,7 +640,7 @@ mod test {
             std::mem::forget(components);
 
             let slice = storage.get_mut(ArchetypeIndex(0)).unwrap();
-            assert_eq!(slice.into_slice(), &[(), (), ()]);
+            assert_eq!(collect(slice), [(), (), ()]);
         }
     }
 
@@ -656,7 +660,7 @@ mod test {
 
         unsafe {
             let slice = storage.get_mut(ArchetypeIndex(0)).unwrap();
-            assert_eq!(slice.into_slice(), &[3usize, 2usize]);
+            assert_eq!(collect(slice), [3usize, 2usize]);
         }
     }
 
@@ -676,7 +680,7 @@ mod test {
 
         unsafe {
             let slice = storage.get_mut(ArchetypeIndex(0)).unwrap();
-            assert_eq!(slice.into_slice(), &[1usize, 2usize]);
+            assert_eq!(collect(slice), [1usize, 2usize]);
         }
     }
 
@@ -829,7 +833,7 @@ mod test {
             unsafe { storage.extend_memcopy(ArchetypeIndex(0), more.as_ptr(), more.len()) };
             assert_eq!(drops.load(Ordering::SeqCst), 0);
             assert_eq!(
-                storage.get(ArchetypeIndex(0)).unwrap().into_slice().len(),
+                storage.get(ArchetypeIndex(0)).unwrap().into_iter().count(),
                 5
             );
         }
@@ -928,9 +932,9 @@ mod test {
         // The data arrived correctly...
         unsafe {
             let slice = dst.get_mut(ArchetypeIndex(0)).unwrap();
-            assert_eq!(slice.into_slice(), &[10usize, 1, 2, 3]);
+            assert_eq!(collect(slice), [10usize, 1, 2, 3]);
         }
-        assert_eq!(src.get(ArchetypeIndex(0)).unwrap().into_slice().len(), 0);
+        assert_eq!(src.get(ArchetypeIndex(0)).unwrap().into_iter().count(), 0);
 
         // ...and the source no longer references the shared buffer, so only we do.
         assert_eq!(

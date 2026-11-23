@@ -187,6 +187,21 @@
 //! * `internals` - Exposes the `legion::internals` module, the building blocks legion is made of, for
 //!   people writing their own ECS. **Unstable**: anything in it may change or disappear in any release,
 //!   including patch releases. Off by default.
+//! * `strided` - Component slices become strided views instead of native slices: [`ComponentSlice`](storage::ComponentSlice),
+//!   [`ComponentSliceMut`](storage::ComponentSliceMut), [`Fetch::find`] and the
+//!   [chunk](query::ChunkView) accessors return `Strided` and
+//!   `StridedMut` rather than `&[T]` and `&mut [T]`. This lets a storage lay out
+//!   components with any stride. **Changes the API.** Off by default.
+//!
+//!   *Performance*: the stride costs a multiply per element, and the compiler can no longer treat the
+//!   components as a plain slice. It recovers the slice code (vectorized loops, `memcpy`) only when it
+//!   can prove, after inlining, that the stride is the element size. Whether it does depends on the
+//!   surrounding code, so the cost is not predictable: on a trivial loop body (`rot.0 = pos.0`) the
+//!   `iter-*` and `for-each-*` benchmarks in `benches/benchmarks.rs` were up to about 3x slower with
+//!   `strided`, for both [`Query::for_each_mut`] and `for` loops over [`Query::iter_mut`]. Heavier loop
+//!   bodies hide the difference (the `transform` benchmark moves by about 2%). Measure your own
+//!   queries: run the benchmarks with and without `--features strided`, always comparing the same
+//!   benchmark binary.
 
 // implementation modules
 // Unstable and not held to the documentation and lint standards of the public API above.
