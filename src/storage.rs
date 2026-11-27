@@ -80,7 +80,13 @@
 #[doc(hidden)]
 pub use crate::internals::storage::next_component_version;
 #[cfg(feature = "strided")]
-pub use crate::internals::storage::{Strided, StridedMut};
+pub use crate::internals::storage::{
+    interleaved::{
+        simple_layout, InterleavedLayout, InterleavedStorage, Padding, PaddingKind, RecordField,
+        RecordLayout,
+    },
+    Strided, StridedMut,
+};
 pub use crate::internals::{
     cons::{ConsAppend, ConsFlatten},
     hash::{ComponentTypeIdHasher, U64Hasher},

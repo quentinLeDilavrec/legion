@@ -136,6 +136,10 @@ name = "internals_events"
 required-features = ["internals", "events"]
 
 [[test]]
+name = "interleaved"
+required-features = ["strided", "internals"]
+
+[[test]]
 name = "strided"
 required-features = ["strided", "internals"]
 

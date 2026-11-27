@@ -191,7 +191,8 @@
 //!   [`ComponentSliceMut`](storage::ComponentSliceMut), [`Fetch::find`] and the
 //!   [chunk](query::ChunkView) accessors return `Strided` and
 //!   `StridedMut` rather than `&[T]` and `&mut [T]`. This lets a storage lay out
-//!   components with any stride. **Changes the API.** Off by default.
+//!   components with any stride. `InterleavedLayout` and `InterleavedStorage` are a storage built on it,
+//!   which stores several component types together, one record per entity. **Changes the API.** Off by default.
 //!
 //!   *Performance*: the stride costs a multiply per element, and the compiler can no longer treat the
 //!   components as a plain slice. It recovers the slice code (vectorized loops, `memcpy`) only when it

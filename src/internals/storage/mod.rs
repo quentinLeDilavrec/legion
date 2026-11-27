@@ -19,6 +19,8 @@ pub mod component;
 pub mod component_set;
 pub mod group;
 pub mod index;
+#[cfg(feature = "strided")]
+pub mod interleaved;
 pub mod packed;
 pub mod raw_alloc;
 pub mod slicevec;
@@ -163,10 +165,15 @@ pub trait UnknownComponentStorage: Any + Send + Sync {
     /// Returns the component metadata.
     fn element_vtable(&self) -> ComponentMeta;
 
-    /// Returns a pointer to the given archetype's component slice.
+    /// Returns a pointer to the given archetype's component slice, and its length in components. Otherwise:
+    /// - Returns `None` if it does not contain the given archetype.
+    /// - Returns `None` for storages whose components are not laid out contiguously (see the `strided` feature).
+    ///
+    /// Note: The components are back to back, so this describes a native slice.
     fn get_raw(&self, archetype: ArchetypeIndex) -> Option<(*const u8, usize)>;
 
-    /// Returns a pointer to the given archetype's component slice.
+    /// Returns a pointer to the given archetype's component slice, and its length in components.
+    /// Otherwise `None` like [`get_raw`](Self::get_raw).
     ///
     /// # Safety
     /// The caller is responsible for ensuring that they have exclusive access to the given archetype's slice.
