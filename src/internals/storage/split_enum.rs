@@ -1292,14 +1292,18 @@ mod test {
         for split in [false, true] {
             let mut buffer = EnumBuffer::<Shape>::empty();
             buffer.ensure_capacity(0, 10);
-            for shape in shapes(&marker, 10) {
+            // Without `Tagged`: the elements are forgotten below, which must not leak an `Arc`.
+            for shape in shapes(&marker, 10)
+                .into_iter()
+                .filter(|shape| !matches!(shape, Shape::Tagged(_)))
+            {
                 buffer.push(0, shape);
             }
             if split {
                 buffer.split();
             }
 
-            // The elements are "moved out" by being forgotten, so their markers stay counted.
+            // The elements are "moved out" by being forgotten.
             unsafe { buffer.reset_after_move_out() };
 
             assert!(buffer.is_empty());
