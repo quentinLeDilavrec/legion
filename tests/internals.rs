@@ -6,10 +6,10 @@ use std::ptr::NonNull;
 use legion::internals::{
     entity::{Allocate, EntityLocation, LocationMap},
     storage::{
-        archetype::ArchetypeIndex, component::ComponentTypeId, component_set::ComponentSet,
-        index::SearchIndex, next_component_version, packed::PackedStorage, raw_alloc::RawAlloc,
-        view_from_raw_parts, ComponentIndex, ComponentMeta, ComponentSlice, ComponentStorage,
-        UnknownComponentStorage,
+        archetype::ArchetypeIndex, component::ComponentTypeId, component_packed::PackedStorage,
+        component_set::ComponentSet, index::SearchIndex, next_component_version,
+        raw_alloc::RawAlloc, view_from_raw_parts, ComponentIndex, ComponentMeta, ComponentSlice,
+        ComponentStorage, UnknownComponentStorage,
     },
 };
 

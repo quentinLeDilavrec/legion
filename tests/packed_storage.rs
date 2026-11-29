@@ -1,5 +1,5 @@
 //! World-level test for potential memory bugs in `PackedStorage`
-//! (`src/internals/storage/packed.rs`).
+//! (`src/internals/storage/packed.rs` and `src/internals/storage/component_packed.rs`).
 //!
 //! Both considered bugs are memory-level problems (a heap overflow and a leak),
 //! which ordinary assertions cannot see.
@@ -95,7 +95,7 @@ fn val_of(world: &mut World, entity: Entity) -> u64 {
 /// Appending to a packed archetype overflows its buffer.
 ///
 /// `PackedStorage` packs archetypes into windows with `cap == len`. The next append has to move
-/// the archetype out of the shared buffer (`ComponentVec::grow`), but it only allocates `len`
+/// the archetype out of the shared buffer (`Buffer::ensure_capacity`), but it only allocates `len`
 /// elements for the new private buffer, then writes the new element past the end of it.
 ///
 /// This test goes through `Entry::add_component`, which calls `extend_memcopy` directly.

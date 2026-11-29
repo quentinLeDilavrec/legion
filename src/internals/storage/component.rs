@@ -6,7 +6,7 @@ use std::{
     hash::Hasher,
 };
 
-use super::{packed::PackedStorage, ComponentStorage};
+use super::{component_packed::PackedStorage, ComponentStorage};
 
 /// A unique ID for a component type.
 #[derive(Copy, Clone, Debug, Eq, PartialOrd, Ord)]

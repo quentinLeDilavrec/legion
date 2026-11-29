@@ -16,6 +16,7 @@ pub use crate::internals::iter::strided::{Strided, StridedMut};
 
 pub mod archetype;
 pub mod component;
+pub mod component_packed;
 pub mod component_set;
 pub mod group;
 pub mod index;
@@ -825,5 +826,272 @@ impl<'a> MultiMut<'a> {
 
     unsafe fn extend_lifetime<'b, T>(value: &'b mut T) -> &'a mut T {
         unsafe { std::mem::transmute::<&'b mut T, &'a mut T>(value) }
+    }
+}
+
+#[cfg(test)]
+use test_support::*;
+
+/// The behaviour every layout must have. Each layout instantiates it with its storage.
+#[cfg(test)]
+macro_rules! storage_tests {
+    ($module:ident, $storage:ident) => {
+        mod $module {
+            use super::*;
+            use crate::internals::storage::{
+                make_elements, Component, ComponentIndex, DropCounter,
+            };
+
+            type Storage<T> = $storage<T>;
+
+            fn collect<T: Copy>(slice: ComponentSliceMut<'_, T>) -> Vec<T> {
+                slice.into_iter().map(|x| *x).collect()
+            }
+
+            fn push<T: Component>(storage: &mut Storage<T>, archetype: u32, mut values: Vec<T>) {
+                // The storage takes the elements, so the vec only frees its buffer.
+                unsafe {
+                    storage.extend_memcopy(
+                        ArchetypeIndex(archetype),
+                        values.as_ptr(),
+                        values.len(),
+                    );
+                    values.set_len(0);
+                }
+            }
+
+            fn read<T: Component + Copy>(storage: &Storage<T>, archetype: u32) -> Vec<T> {
+                storage
+                    .get(ArchetypeIndex(archetype))
+                    .unwrap()
+                    .into_iter()
+                    .map(|x| *x)
+                    .collect()
+            }
+
+            fn with_archetypes<T: Component>(count: u32) -> Storage<T> {
+                let mut storage = Storage::<T>::default();
+                for i in 0..count {
+                    storage.insert_archetype(ArchetypeIndex(i), None);
+                }
+                storage
+            }
+
+            #[test]
+            fn create_storage() {
+                drop(Storage::<usize>::default());
+            }
+
+            #[test]
+            fn create_zst_storage() {
+                drop(Storage::<()>::default());
+            }
+
+            #[test]
+            fn insert_archetype() {
+                let mut storage = Storage::<usize>::default();
+                storage.insert_archetype(ArchetypeIndex(0), Some(0));
+            }
+
+            #[test]
+            fn insert_zst_archetype() {
+                let mut storage = Storage::<()>::default();
+                storage.insert_archetype(ArchetypeIndex(0), Some(0));
+            }
+
+            #[test]
+            fn insert_components() {
+                let mut storage = with_archetypes::<usize>(1);
+                push(&mut storage, 0, vec![1, 2, 3]);
+
+                let slice = unsafe { storage.get_mut(ArchetypeIndex(0)) }.unwrap();
+                assert_eq!(collect(slice), [1usize, 2, 3]);
+            }
+
+            #[test]
+            fn insert_zst_components() {
+                let mut storage = with_archetypes::<()>(1);
+                push(&mut storage, 0, vec![(), (), ()]);
+
+                let slice = unsafe { storage.get_mut(ArchetypeIndex(0)) }.unwrap();
+                assert_eq!(collect(slice), [(), (), ()]);
+            }
+
+            #[test]
+            fn growing_keeps_the_contents() {
+                let mut storage = with_archetypes::<usize>(1);
+                let mut expected = Vec::new();
+                for i in 0..100 {
+                    push(&mut storage, 0, vec![i]);
+                    expected.push(i);
+                }
+                assert_eq!(read(&storage, 0), expected);
+            }
+
+            #[test]
+            fn ensure_capacity_keeps_the_contents_and_the_slice_table() {
+                let mut storage = with_archetypes::<usize>(1);
+                push(&mut storage, 0, vec![1, 2, 3]);
+                storage.pack(0);
+
+                storage.ensure_capacity(ArchetypeIndex(0), 100);
+                assert_eq!(read(&storage, 0), [1, 2, 3]);
+
+                push(&mut storage, 0, (4..104).collect());
+                assert_eq!(read(&storage, 0), (1..104).collect::<Vec<_>>());
+            }
+
+            #[test]
+            fn swap_remove_first() {
+                let mut storage = with_archetypes::<usize>(1);
+                push(&mut storage, 0, vec![1, 2, 3]);
+
+                storage.swap_remove(ArchetypeIndex(0), ComponentIndex(0));
+                assert_eq!(read(&storage, 0), [3, 2]);
+            }
+
+            #[test]
+            fn swap_remove_last() {
+                let mut storage = with_archetypes::<usize>(1);
+                push(&mut storage, 0, vec![1, 2, 3]);
+
+                storage.swap_remove(ArchetypeIndex(0), ComponentIndex(2));
+                assert_eq!(read(&storage, 0), [1, 2]);
+            }
+
+            /// Fragmentation divides by `entity_len`,
+            /// so an empty storage yields NaN (no archetypes: 0/0)
+            /// or infinity (empty loose archetypes: 1/0).
+            #[test]
+            fn fragmentation_of_empty_storage_is_finite() {
+                let no_archetypes = Storage::<usize>::default();
+                assert!(no_archetypes.fragmentation().is_finite());
+
+                let storage = with_archetypes::<usize>(1);
+                assert!(storage.fragmentation().is_finite());
+            }
+
+            #[test]
+            fn packing_keeps_the_contents_and_later_writes_work() {
+                let mut storage = with_archetypes::<usize>(3);
+                push(&mut storage, 0, vec![1, 2, 3]);
+                push(&mut storage, 1, vec![10]);
+                push(&mut storage, 2, vec![100, 200]);
+
+                storage.pack(0);
+                assert_eq!(read(&storage, 0), [1, 2, 3]);
+                assert_eq!(read(&storage, 1), [10]);
+                assert_eq!(read(&storage, 2), [100, 200]);
+
+                push(&mut storage, 1, vec![11, 12, 13, 14]);
+                storage.swap_remove(ArchetypeIndex(0), ComponentIndex(0));
+                storage.pack(0);
+                assert_eq!(read(&storage, 0), [3, 2]);
+                assert_eq!(read(&storage, 1), [10, 11, 12, 13, 14]);
+                assert_eq!(read(&storage, 2), [100, 200]);
+            }
+
+            #[test]
+            fn transfer_archetype_into_an_empty_archetype() {
+                let mut src = with_archetypes::<usize>(1);
+                push(&mut src, 0, vec![1, 2, 3]);
+                let mut dst = with_archetypes::<usize>(1);
+
+                src.transfer_archetype(ArchetypeIndex(0), ArchetypeIndex(0), &mut dst);
+
+                assert_eq!(read(&dst, 0), [1, 2, 3]);
+                assert!(read(&src, 0).is_empty());
+            }
+
+            #[test]
+            fn transfer_archetype_into_a_non_empty_archetype() {
+                let mut src = with_archetypes::<usize>(1);
+                push(&mut src, 0, vec![1, 2, 3]);
+                src.pack(0);
+                let mut dst = with_archetypes::<usize>(1);
+                push(&mut dst, 0, vec![10]);
+
+                src.transfer_archetype(ArchetypeIndex(0), ArchetypeIndex(0), &mut dst);
+
+                assert_eq!(read(&dst, 0), [10, 1, 2, 3]);
+                assert!(read(&src, 0).is_empty());
+            }
+
+            #[test]
+            fn move_component_between_archetypes() {
+                let mut storage = with_archetypes::<usize>(2);
+                push(&mut storage, 0, vec![1, 2, 3]);
+                push(&mut storage, 1, vec![10]);
+
+                storage.move_component(ArchetypeIndex(0), ComponentIndex(0), ArchetypeIndex(1));
+
+                assert_eq!(read(&storage, 0), [3, 2]);
+                assert_eq!(read(&storage, 1), [10, 1]);
+            }
+
+            /// Every element is dropped exactly once, however it got removed or moved.
+            #[test]
+            fn every_element_is_dropped_exactly_once() {
+                let drops = Arc::new(AtomicUsize::new(0));
+                {
+                    let mut storage = with_archetypes::<DropCounter>(2);
+                    push(&mut storage, 0, make_elements(&drops, 4));
+                    push(&mut storage, 1, make_elements(&drops, 2));
+                    assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+                    storage.pack(0);
+                    push(&mut storage, 0, make_elements(&drops, 3));
+                    assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+                    storage.swap_remove(ArchetypeIndex(0), ComponentIndex(1));
+                    assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+                    storage.move_component(ArchetypeIndex(1), ComponentIndex(0), ArchetypeIndex(0));
+                    assert_eq!(drops.load(Ordering::SeqCst), 1);
+                }
+                assert_eq!(drops.load(Ordering::SeqCst), 9);
+            }
+        }
+    };
+}
+
+#[cfg(test)]
+pub(crate) use storage_tests;
+
+/// Helpers shared by the tests of the storages.
+#[cfg(test)]
+mod test_support {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    /// Component that records how many times it has been dropped, via a per-test counter.
+    ///
+    /// `Component` requires `Send + Sync`, hence the atomic counter.
+    pub struct DropCounter {
+        _value: u64,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Builds `count` droppable elements.
+    ///
+    /// A test which memcopies them into a storage must then `set_len(0)` on the vec, or its drop
+    /// would drop the elements a second time.
+    pub fn make_elements(drops: &Arc<AtomicUsize>, count: usize) -> Vec<DropCounter> {
+        (0..count as u64)
+            .map(|i| {
+                DropCounter {
+                    _value: i,
+                    drops: Arc::clone(drops),
+                }
+            })
+            .collect()
     }
 }

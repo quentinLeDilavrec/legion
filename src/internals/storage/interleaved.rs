@@ -1,6 +1,6 @@
 //! A component storage which stores several component types together, like a tuple.
 //!
-//! [`PackedStorage`](super::packed::PackedStorage) keeps each component type in its own array.
+//! [`PackedStorage`](super::component_packed::PackedStorage) keeps each component type in its own array.
 //! An [`InterleavedLayout`] instead names a *group* of component types, and every archetype's
 //! components of those types share one allocation of records: one record per entity, holding
 //! its `A`, its `B`, and so on, back to back. Reading all of an entity's grouped components
@@ -79,7 +79,7 @@
 //! # Limitations
 //!
 //! - Legion picks a component's storage type through `Component::Storage`,
-//!   which is [`PackedStorage`](super::packed::PackedStorage) for every type.
+//!   which is [`PackedStorage`](super::component_packed::PackedStorage) for every type.
 //!   Queries and worlds therefore cannot use this storage yet;
 //!   it can be used through [`Components`] and the storage traits.
 //! - Components are not contiguous, so [`get_raw`](UnknownComponentStorage::get_raw) and

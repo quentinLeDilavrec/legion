@@ -97,9 +97,9 @@ pub use crate::internals::{
     storage::{
         archetype::{Archetype, ArchetypeIndex, EntityLayout},
         component::{Component, ComponentTypeId},
+        component_packed::PackedStorage,
         group::{Group, GroupDef, GroupSource},
         index::SearchIndex,
-        packed::PackedStorage,
         view_from_raw_parts, view_from_raw_parts_mut, ComponentIndex, ComponentMeta,
         ComponentSlice, ComponentSliceMut, ComponentStorage, Components, Epoch, MultiMut,
         PackOptions, PackableStorage, SliceView, SliceViewMut, UnknownComponentStorage, Version,

@@ -1,14 +1,45 @@
-//! Component storage which can pack archetypes into contiguous memory.
+//! Component storage which keeps an array of components per archetype, and may rearrange them.
+//!
+//! A [`PackingStorage`] does all of the bookkeeping a legion storage needs: the archetype index,
+//! the slice table that queries read, versions, and the epoch clock. What an archetype's array
+//! looks like in memory, and how the arrays get rearranged over time, is left to an
+//! [`ArrayLayout`] (an [`ElementLayout`] whose elements are one array):
+//!
+//! ```text
+//!                  PackingStorage<L, T>
+//!                          |
+//!                 Vec<L>   one layout per archetype
+//!                          |
+//!        Loose<T>   |   Buffer<T>  (component_packed.rs)
+//!        one owned  |   Loose, or a window into an allocation shared with other archetypes
+//!        allocation |
+//! ```
+//!
+//! - [`Loose`] is the simplest layout, and the one the others build on: an allocation owned by
+//!   one archetype, with `len` initialised elements. It is the layout of [`PlainStorage`], which
+//!   never moves anything.
+//! - [`Buffer`](super::component_packed::Buffer) is a `Loose` array that can be packed into a
+//!   shared allocation, and unpacked again when it needs room.
+//!   [`PackedStorage`](super::component_packed::PackedStorage) is the storage using it, and is
+//!   what `Component::Storage` is.
+//!
+//! The two traits split the work. [`ElementLayout`] is all that packing needs to know about an
+//! archetype's elements: how many there are, how to make room, how to remove one, and how to
+//! rearrange several archetypes. [`ArrayLayout`] adds what this storage needs to read and write
+//! them: one array of `Item`s, because that is what its slice table, and the queries reading it,
+//! expect. The layout is free to decide where that array lives, and when it moves. A layout which
+//! cannot be read that way (components of several types stored together, say) needs a storage of
+//! its own, like [`InterleavedStorage`](super::interleaved); the packing policy can still be
+//! written against [`ElementLayout`].
+//!
+//! Every layout makes a different concrete storage type. [`Components::get_downcast`] looks a
+//! storage up by `Component::Storage`, which is `PackedStorage` for every type, so a storage with
+//! another layout is reached through the storage traits (or `register_component_raw`), and a
+//! query for its component type would find nothing.
+//!
+//! [`Components::get_downcast`]: super::Components::get_downcast
 
-use std::{
-    cell::UnsafeCell,
-    iter::Zip,
-    mem::size_of,
-    ops::{Deref, DerefMut},
-    ptr::NonNull,
-    rc::Rc,
-    slice::Iter,
-};
+use std::{cell::UnsafeCell, iter::Zip, mem::ManuallyDrop, ptr::NonNull, slice::Iter};
 
 use super::{
     archetype::ArchetypeIndex, component::Component, next_component_version, raw_alloc::RawAlloc,
@@ -16,219 +47,312 @@ use super::{
     ComponentSliceMut, ComponentStorage, Epoch, PackableStorage, UnknownComponentStorage,
 };
 
-/// The memory backing a [`ComponentVec`]. A buffer only owns memory, never the elements stored in
-/// it, so replacing a buffer never drops any elements.
-#[derive(Debug)]
-enum Buffer<T> {
-    /// A window into an allocation shared with other archetypes.
-    Packed {
-        raw: Rc<RawAlloc<T>>,
-        offset: usize,
-        cap: usize,
-    },
-    /// An allocation owned exclusively by a single archetype.
-    Loose {
-        raw: RawAlloc<T>,
-        last_written: Epoch,
-    },
+/// The elements of one archetype, and the policy for rearranging those of several archetypes.
+///
+/// This is what packing needs to know about an archetype's elements, and nothing about how they
+/// are read or written: how many there are, how to make room for more, how to remove one, and how
+/// to rearrange several archetypes. A layout is free to keep its elements however it likes, for
+/// instance in one array, or in several. [`ArrayLayout`] is the one whose elements are a single
+/// array.
+///
+/// A layout owns the elements it holds: they are dropped when it is dropped, and not before.
+///
+/// # Safety
+/// Implementations must uphold:
+/// - Elements are moved, never duplicated or lost: after any method the layout owns exactly the
+///   elements it had, plus those added, minus those removed. In particular, nothing a layout
+///   moves to another place may be dropped from the old one.
+/// - [`len`](Self::len) is the number of elements the layout owns.
+/// - The layout may be sent to another thread together with the storage that owns it, and shared
+///   with it. If it contains shared state (such as an `Rc`), that state must only be reachable
+///   through the storages of one [`Components`](super::Components).
+pub unsafe trait ElementLayout: Sized {
+    /// The type of the elements.
+    type Item;
+
+    /// An empty layout.
+    fn empty() -> Self;
+
+    /// The number of elements.
+    fn len(&self) -> usize;
+
+    /// Returns `true` if there is no element.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Makes sure there is room for `space` more elements, so that adding them does not have to
+    /// make room again. `epoch` is the current epoch.
+    fn ensure_capacity(&mut self, epoch: Epoch, space: usize);
+
+    /// Removes the element at `index` and returns it, moving the last element into its place.
+    ///
+    /// # Panics
+    /// Panics if `index` is out of bounds.
+    fn swap_remove(&mut self, epoch: Epoch, index: usize) -> Self::Item;
+
+    /// Releases the memory without dropping any element, leaving an empty layout.
+    ///
+    /// # Safety
+    /// The caller must have moved the elements out (e.g. by memcopy), so that they are not dropped
+    /// twice.
+    unsafe fn reset_after_move_out(&mut self);
+
+    /// A heuristic estimating the cache misses saved, per entity, by [`pack`](Self::pack).
+    /// `entity_len` is the number of elements in `layouts`. See [`PackableStorage::fragmentation`].
+    ///
+    /// A layout which never moves has nothing to save: that is the default.
+    fn fragmentation(layouts: &[Self], entity_len: usize) -> f32 {
+        let _ = (layouts, entity_len);
+        0.0
+    }
+
+    /// Rearranges the layouts of the archetypes which were not written since `epoch_threshold`,
+    /// and returns the number of elements that were moved. See [`PackableStorage::pack`].
+    ///
+    /// The storage refreshes its slice table afterwards, so the layout does not have to.
+    /// The default moves nothing.
+    fn pack(layouts: &mut [Self], epoch_threshold: Epoch) -> usize {
+        let _ = (layouts, epoch_threshold);
+        0
+    }
 }
 
-impl<T> Buffer<T> {
-    fn empty() -> Self {
-        Self::Loose {
-            raw: RawAlloc::new(0),
-            last_written: 0,
+/// An [`ElementLayout`] whose elements are one array, which is what [`PackingStorage`] reads.
+///
+/// # Safety
+/// Implementations must uphold:
+/// - [`as_raw_slice`](Self::as_raw_slice) returns a non-null, aligned pointer which is valid for
+///   reads and writes of the returned number of initialised elements, which is
+///   [`len`](ElementLayout::len). The pointer stays valid until the next call taking `&mut self`,
+///   and no other layout owns any of these elements. It may dangle if `len()` is zero or the
+///   element is zero-sized.
+/// - [`extend_memcopy`](Self::extend_memcopy) appends the elements at the end of that array.
+pub unsafe trait ArrayLayout: ElementLayout {
+    /// A pointer to the first element, and the number of elements.
+    fn as_raw_slice(&self) -> (NonNull<Self::Item>, usize);
+
+    /// Appends `count` elements, copied from `ptr`. `epoch` is the current epoch.
+    ///
+    /// # Safety
+    /// `ptr` must be valid for reads of `count` elements, which must be valid instances of
+    /// `Item`. They are moved into the layout, so the caller must not drop the source afterwards.
+    unsafe fn extend_memcopy(&mut self, epoch: Epoch, ptr: *const Self::Item, count: usize);
+}
+
+/// The capacity to grow to when there is room for `len` elements and `space` more are needed.
+fn grown_capacity(len: usize, space: usize) -> usize {
+    len.checked_mul(2)
+        .and_then(|doubled| doubled.checked_add(space))
+        .expect("component storage capacity overflow")
+}
+
+/// Removes the element at `index` of the `len` elements at `ptr` and returns it, moving the last
+/// element into its place. The caller must then consider the array one element shorter.
+///
+/// # Safety
+/// `ptr` must be valid for reads and writes of `len` initialised elements.
+///
+/// # Panics
+/// Panics if `index` is out of bounds.
+pub(super) unsafe fn swap_remove_raw<T>(ptr: NonNull<T>, len: usize, index: usize) -> T {
+    assert!(len > index);
+    unsafe {
+        let item_ptr = ptr.as_ptr().add(index);
+        let last_ptr = ptr.as_ptr().add(len - 1);
+        if index < len - 1 {
+            std::ptr::swap(item_ptr, last_ptr);
+        }
+        std::ptr::read(last_ptr)
+    }
+}
+
+/// Drops the `len` elements at `ptr`.
+///
+/// # Safety
+/// `ptr` must be valid for reads and writes of `len` initialised elements, which must not be used
+/// afterwards.
+pub(super) unsafe fn drop_raw<T>(ptr: NonNull<T>, len: usize) {
+    if std::mem::needs_drop::<T>() {
+        for i in 0..len {
+            unsafe { std::ptr::drop_in_place(ptr.as_ptr().add(i)) };
         }
     }
 }
 
-/// The components of a single archetype.
+/// The simplest array layout: an allocation owned by one archetype, holding `len` initialised
+/// elements at its start.
 ///
-/// Owns the `len` initialized elements at the start of its [`Buffer`], and drops them when it is
-/// dropped.
+/// It knows nothing about epochs or packing. Other layouts are built on it.
 #[derive(Debug)]
-struct ComponentVec<T> {
-    buffer: Buffer<T>,
+pub struct Loose<T> {
+    raw: RawAlloc<T>,
     len: usize,
 }
 
-impl<T> ComponentVec<T> {
-    fn new() -> Self {
+impl<T> Loose<T> {
+    /// Constructs an empty array, which does not allocate.
+    pub fn new() -> Self {
         Self {
-            buffer: Buffer::empty(),
+            raw: RawAlloc::new(0),
             len: 0,
         }
     }
 
-    fn should_pack(&self, epoch_threshold: Epoch) -> bool {
-        match &self.buffer {
-            Buffer::Loose { last_written, .. } => *last_written <= epoch_threshold,
-            Buffer::Packed { .. } => true,
+    /// Constructs an array of the first `len` elements of `raw`.
+    ///
+    /// # Safety
+    /// The first `len` elements of `raw` must be initialised, and are owned by the array.
+    pub unsafe fn from_raw_parts(raw: RawAlloc<T>, len: usize) -> Self {
+        debug_assert!(len <= raw.capacity());
+        Self { raw, len }
+    }
+
+    /// Constructs an array holding a copy of the `len` elements at `ptr`, with room for `space`
+    /// more, sized like [`ensure_capacity`](Self::ensure_capacity) would have grown it.
+    ///
+    /// # Safety
+    /// `ptr` must be valid for reads of `len` elements, which must be valid instances of `T`.
+    /// They are moved into the array, so the caller must not use or drop the source afterwards.
+    pub unsafe fn from_copy(ptr: *const T, len: usize, space: usize) -> Self {
+        let raw = RawAlloc::new(grown_capacity(len, space));
+        unsafe { std::ptr::copy_nonoverlapping(ptr, raw.ptr().as_ptr(), len) };
+        Self { raw, len }
+    }
+
+    /// Takes the allocation and the number of initialised elements at its start apart.
+    /// The elements are now the caller's.
+    pub fn into_parts(self) -> (RawAlloc<T>, usize) {
+        let this = ManuallyDrop::new(self);
+        // Safety: `this` is never used or dropped again, so `raw` is moved out exactly once,
+        // and its elements are not dropped here.
+        (unsafe { std::ptr::read(&raw const this.raw) }, this.len)
+    }
+
+    /// The number of elements.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` if there is no element.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The number of elements the allocation has room for.
+    pub fn capacity(&self) -> usize {
+        self.raw.capacity()
+    }
+
+    /// A pointer to the first element, and the number of elements.
+    pub fn as_raw_slice(&self) -> (NonNull<T>, usize) {
+        (self.raw.ptr(), self.len)
+    }
+
+    /// Sets the number of elements.
+    ///
+    /// # Safety
+    /// The first `len` elements must be initialised, and `len` must not exceed the capacity.
+    /// Lowering the length forgets the elements past it: the caller must have moved them out.
+    pub unsafe fn set_len(&mut self, len: usize) {
+        debug_assert!(len <= self.capacity());
+        self.len = len;
+    }
+
+    /// Makes sure there is room for `space` more elements. Returns `true` if it had to grow.
+    pub fn ensure_capacity(&mut self, space: usize) -> bool {
+        if self.capacity() - self.len >= space {
+            return false;
         }
+        debug_assert_ne!(std::mem::size_of::<T>(), 0);
+        self.raw.grow(grown_capacity(self.len, space));
+        true
     }
 
-    fn capacity(&self) -> usize {
-        match &self.buffer {
-            Buffer::Packed { cap, .. } => *cap,
-            Buffer::Loose { raw, .. } => raw.capacity(),
-        }
-    }
-
-    fn as_raw_slice(&self) -> (NonNull<T>, usize) {
-        let ptr = match &self.buffer {
-            // Safety: a packed slice always lies within the shared allocation,
-            // i.e. `offset + cap <= raw.capacity()` (established in `ComponentVec::pack`),
-            // so `add` stays in bounds.
-            Buffer::Packed { raw, offset, .. } => unsafe { raw.ptr().add(*offset) },
-            Buffer::Loose { raw, .. } => raw.ptr(),
-        };
-        (ptr, self.len)
-    }
-
-    fn estimate_fragmentation(&self) -> f32 {
-        match &self.buffer {
-            Buffer::Loose { .. } => 1f32,
-            Buffer::Packed { cap, .. } => {
-                let empty = cap - self.len;
-                f32::min(1f32, empty as f32 * size_of::<T>() as f32 / 16f32)
-            }
-        }
-    }
-
-    /// Records a write at `epoch`. Packed buffers are not tracked.
-    fn mark_written(&mut self, epoch: Epoch) {
-        if let Buffer::Loose { last_written, .. } = &mut self.buffer {
-            *last_written = epoch;
-        }
-    }
-
-    unsafe fn extend_memcopy(&mut self, epoch: Epoch, ptr: *const T, count: usize) {
-        self.ensure_capacity(epoch, count);
-        let (dst, len) = self.as_raw_slice();
-        unsafe { std::ptr::copy_nonoverlapping(ptr, dst.as_ptr().add(len), count) };
+    /// Appends `count` elements, copied from `ptr`.
+    ///
+    /// # Safety
+    /// `ptr` must be valid for reads of `count` elements, which must be valid instances of `T`.
+    /// They are moved into the array, so the caller must not drop the source afterwards.
+    pub unsafe fn extend_memcopy(&mut self, ptr: *const T, count: usize) {
+        self.ensure_capacity(count);
+        unsafe { std::ptr::copy_nonoverlapping(ptr, self.raw.ptr().as_ptr().add(self.len), count) };
         self.len += count;
-        self.mark_written(epoch);
     }
 
-    fn ensure_capacity(&mut self, epoch: Epoch, space: usize) {
-        if self.capacity() - self.len < space {
-            let new_capacity = self
-                .len
-                .checked_mul(2)
-                .and_then(|doubled| doubled.checked_add(space))
-                .expect("component storage capacity overflow");
-            self.grow(epoch, new_capacity);
-        }
-    }
-
-    fn swap_remove(&mut self, epoch: Epoch, index: usize) -> T {
-        let (ptr, len) = self.as_raw_slice();
-        assert!(len > index);
-
-        let value = unsafe {
-            let item_ptr = ptr.as_ptr().add(index);
-            let last_ptr = ptr.as_ptr().add(len - 1);
-            if index < len - 1 {
-                std::ptr::swap(item_ptr, last_ptr);
-            }
-            std::ptr::read(last_ptr)
-        };
+    /// Removes the element at `index` and returns it, moving the last element into its place.
+    ///
+    /// # Panics
+    /// Panics if `index` is out of bounds.
+    pub fn swap_remove(&mut self, index: usize) -> T {
+        // Safety: the first `len` elements are initialised.
+        let value = unsafe { swap_remove_raw(self.raw.ptr(), self.len, index) };
         self.len -= 1;
-        self.mark_written(epoch);
         value
     }
+}
 
-    fn grow(&mut self, epoch: Epoch, new_capacity: usize) {
-        debug_assert_ne!(std::mem::size_of::<T>(), 0);
-
-        match &mut self.buffer {
-            Buffer::Packed { cap, .. } => {
-                // if we are currently packed, then allocate new storage and switch to loose
-                debug_assert!(*cap < new_capacity);
-                let new_alloc = RawAlloc::new(new_capacity);
-                let (src, len) = self.as_raw_slice();
-                unsafe {
-                    std::ptr::copy_nonoverlapping(src.as_ptr(), new_alloc.ptr().as_ptr(), len)
-                };
-
-                // This only releases our reference to the shared allocation; the elements now
-                // live in the new buffer.
-                self.buffer = Buffer::Loose {
-                    raw: new_alloc,
-                    last_written: epoch,
-                };
-            }
-            Buffer::Loose { raw, last_written } => {
-                // if we are already free, try and resize the allocation
-                raw.grow(new_capacity);
-                *last_written = epoch;
-            }
-        }
-    }
-
-    /// Moves the elements into `dst` at `offset`, and makes `dst` the new backing buffer.
-    ///
-    /// # Safety
-    /// `dst` must have room for `len` elements starting at `offset`, and that range must not be
-    /// used by anything else.
-    unsafe fn pack(&mut self, dst: Rc<RawAlloc<T>>, offset: usize) {
-        let (ptr, len) = self.as_raw_slice();
-        debug_assert_ne!(std::mem::size_of::<T>(), 0);
-        debug_assert!(dst.capacity() >= offset.checked_add(len).unwrap());
-        unsafe { std::ptr::copy_nonoverlapping(ptr.as_ptr(), dst.ptr().as_ptr().add(offset), len) };
-
-        // This only releases the old buffer; the elements now live in `dst`.
-        self.buffer = Buffer::Packed {
-            raw: dst,
-            offset,
-            cap: len,
-        };
-    }
-
-    /// Releases the buffer without dropping any elements, leaving an empty vec.
-    ///
-    /// # Safety
-    /// The caller must have moved the elements out (e.g. by memcopy), so that they are not
-    /// dropped twice.
-    unsafe fn reset_after_move_out(&mut self) {
-        self.len = 0;
-        self.buffer = Buffer::empty();
+impl<T> Default for Loose<T> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-impl<T> Deref for ComponentVec<T> {
-    type Target = [T];
-    fn deref(&self) -> &Self::Target {
-        let (ptr, len) = self.as_raw_slice();
-        unsafe { std::slice::from_raw_parts(ptr.as_ptr(), len) }
-    }
-}
-
-impl<T> DerefMut for ComponentVec<T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        let (ptr, len) = self.as_raw_slice();
-        unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), len) }
-    }
-}
-
-impl<T> Drop for ComponentVec<T> {
+impl<T> Drop for Loose<T> {
     fn drop(&mut self) {
-        if std::mem::needs_drop::<T>() {
-            unsafe {
-                let (ptr, len) = self.as_raw_slice();
-                for i in 0..len {
-                    std::ptr::drop_in_place(ptr.as_ptr().add(i));
-                }
-            }
-        }
+        // Safety: the first `len` elements are initialised, and owned by `self`.
+        unsafe { drop_raw(self.raw.ptr(), self.len) };
     }
 }
+
+// Safety: `RawAlloc` owns its memory exclusively, and `Loose` owns the elements, drops them, and
+// never moves them anywhere on its own.
+unsafe impl<T> ElementLayout for Loose<T> {
+    type Item = T;
+
+    fn empty() -> Self {
+        Self::new()
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn ensure_capacity(&mut self, _epoch: Epoch, space: usize) {
+        Loose::ensure_capacity(self, space);
+    }
+
+    fn swap_remove(&mut self, _epoch: Epoch, index: usize) -> T {
+        Loose::swap_remove(self, index)
+    }
+
+    unsafe fn reset_after_move_out(&mut self) {
+        // Safety: the caller moved the elements out.
+        unsafe { self.set_len(0) };
+        *self = Self::new();
+    }
+}
+
+// Safety: `as_raw_slice` is the allocation and the length, and `extend_memcopy` appends to it.
+unsafe impl<T> ArrayLayout for Loose<T> {
+    fn as_raw_slice(&self) -> (NonNull<T>, usize) {
+        Loose::as_raw_slice(self)
+    }
+
+    unsafe fn extend_memcopy(&mut self, _epoch: Epoch, ptr: *const T, count: usize) {
+        unsafe { Loose::extend_memcopy(self, ptr, count) };
+    }
+}
+
+/// A [`PackingStorage`] which never packs: every archetype owns its allocation.
+pub type PlainStorage<T> = PackingStorage<Loose<T>>;
 
 /// Stores a slice of components of type `T` for each archetype.
 /// Archetype slices are sorted according to the group that component `T` belongs to.
-/// Each slice _may_ be packed into a single allocation to optimise for group-based access.
+/// What each slice looks like in memory, and whether slices are moved together to optimise for
+/// group-based access, is up to the [`ArrayLayout`] `L`.
 #[derive(Debug)]
-pub struct PackedStorage<T: Component> {
+pub struct PackingStorage<L: ArrayLayout, T: Component = <L as ElementLayout>::Item> {
     // Sparse indirection table
     index: Vec<usize>,
     // Ordered archetype slices: (ptr, len)
@@ -239,24 +363,24 @@ pub struct PackedStorage<T: Component> {
     epoch: Epoch,
     // Ordered archetype versions
     versions: Vec<UnsafeCell<u64>>,
-    // Ordered allocation metadata
-    allocations: Vec<ComponentVec<T>>,
+    // Ordered archetype layouts
+    pub(super) layouts: Vec<L>,
 }
 
 // these are needed because of the UnsafeCell in versions
 // but we write protect that ourselves
-unsafe impl<T: Component> Send for PackedStorage<T> {}
-unsafe impl<T: Component> Sync for PackedStorage<T> {}
+unsafe impl<L: ArrayLayout<Item = T>, T: Component> Send for PackingStorage<L, T> {}
+unsafe impl<L: ArrayLayout<Item = T>, T: Component> Sync for PackingStorage<L, T> {}
 
-impl<T: Component> PackedStorage<T> {
+impl<L: ArrayLayout<Item = T>, T: Component> PackingStorage<L, T> {
     fn swap_remove_internal(
         &mut self,
         ArchetypeIndex(archetype): ArchetypeIndex,
         ComponentIndex(index): ComponentIndex,
     ) -> T {
         let slice_index = self.index[archetype as usize];
-        let allocation = &mut self.allocations[slice_index];
-        let component = allocation.swap_remove(self.epoch, index);
+        let layout = &mut self.layouts[slice_index];
+        let component = layout.swap_remove(self.epoch, index);
         self.update_slice(slice_index);
         self.entity_len -= 1;
         component
@@ -264,7 +388,7 @@ impl<T: Component> PackedStorage<T> {
 
     #[inline]
     fn update_slice(&mut self, slice_index: usize) {
-        self.slices[slice_index] = self.allocations[slice_index].as_raw_slice();
+        self.slices[slice_index] = self.layouts[slice_index].as_raw_slice();
     }
 
     fn index(&self, ArchetypeIndex(archetype): ArchetypeIndex) -> usize {
@@ -272,7 +396,9 @@ impl<T: Component> PackedStorage<T> {
     }
 }
 
-impl<T: Component> UnknownComponentStorage for PackedStorage<T> {
+impl<L: 'static + ArrayLayout<Item = T>, T: Component> UnknownComponentStorage
+    for PackingStorage<L, T>
+{
     fn move_component(
         &mut self,
         source: ArchetypeIndex,
@@ -284,13 +410,13 @@ impl<T: Component> UnknownComponentStorage for PackedStorage<T> {
         let dst_slice_index = self.index(dst);
 
         // remove component from source slice
-        let src_allocation = &mut self.allocations[src_slice_index];
-        let value = src_allocation.swap_remove(self.epoch, index.0);
+        let src_layout = &mut self.layouts[src_slice_index];
+        let value = src_layout.swap_remove(self.epoch, index.0);
 
         // insert component into destination slice
-        let dst_allocation = &mut self.allocations[dst_slice_index];
+        let dst_layout = &mut self.layouts[dst_slice_index];
         unsafe {
-            dst_allocation.extend_memcopy(self.epoch, std::ptr::from_ref(&value), 1);
+            dst_layout.extend_memcopy(self.epoch, std::ptr::from_ref(&value), 1);
             *self.versions[dst_slice_index].get() = next_component_version();
         }
 
@@ -306,13 +432,13 @@ impl<T: Component> UnknownComponentStorage for PackedStorage<T> {
         let index = index.unwrap_or(self.slices.len());
         let arch_index = archetype.0 as usize;
 
-        // create new vector for archetype
-        let allocation = ComponentVec::<T>::new();
+        // create new layout for archetype
+        let layout = L::empty();
 
         // insert archetype into collections
-        self.slices.insert(index, allocation.as_raw_slice());
+        self.slices.insert(index, layout.as_raw_slice());
         self.versions.insert(index, UnsafeCell::new(0));
-        self.allocations.insert(index, allocation);
+        self.layouts.insert(index, layout);
 
         // update index
         for i in self.index.iter_mut().filter(|i| **i != !0 && **i >= index) {
@@ -335,17 +461,14 @@ impl<T: Component> UnknownComponentStorage for PackedStorage<T> {
         let dst_index = dst.index(dst_archetype);
 
         // update total counts
-        let count = self.allocations[src_index].len();
+        let count = self.layouts[src_index].len();
         self.entity_len -= count;
         dst.entity_len += count;
 
-        if dst.allocations[dst_index].is_empty() {
+        if dst.layouts[dst_index].is_empty() {
             // fast path:
-            // swap the allocations
-            std::mem::swap(
-                &mut self.allocations[src_index],
-                &mut dst.allocations[dst_index],
-            );
+            // swap the layouts
+            std::mem::swap(&mut self.layouts[src_index], &mut dst.layouts[dst_index]);
 
             // bump destination version
             unsafe { *dst.versions[dst_index].get() = next_component_version() };
@@ -355,9 +478,9 @@ impl<T: Component> UnknownComponentStorage for PackedStorage<T> {
             unsafe { dst.extend_memcopy_raw(dst_archetype, ptr, len) };
 
             // Safety: The components were memcopied into the destination, so reset the source
-            // without running their destructors. This also releases its buffer,
+            // without running their destructors. This also releases its memory,
             // or its reference to a shared packed buffer.
-            unsafe { self.allocations[src_index].reset_after_move_out() };
+            unsafe { self.layouts[src_index].reset_after_move_out() };
         }
 
         // update slice pointers
@@ -419,85 +542,58 @@ impl<T: Component> UnknownComponentStorage for PackedStorage<T> {
         count: usize,
     ) {
         let slice_index = self.index[archetype as usize];
-        let allocation = &mut self.allocations[slice_index];
-        unsafe { allocation.extend_memcopy(self.epoch, ptr.cast::<T>(), count) };
-        self.slices[slice_index] = allocation.as_raw_slice();
+        let layout = &mut self.layouts[slice_index];
+        unsafe { layout.extend_memcopy(self.epoch, ptr.cast::<T>(), count) };
+        self.slices[slice_index] = layout.as_raw_slice();
         self.entity_len += count;
         unsafe { *self.versions[slice_index].get() = next_component_version() };
     }
 
     fn ensure_capacity(&mut self, ArchetypeIndex(archetype): ArchetypeIndex, capacity: usize) {
         let slice_index = self.index[archetype as usize];
-        let allocation = &mut self.allocations[slice_index];
-        allocation.ensure_capacity(self.epoch, capacity);
+        let layout = &mut self.layouts[slice_index];
+        layout.ensure_capacity(self.epoch, capacity);
+        // A layout may move its array to make room.
+        self.slices[slice_index] = layout.as_raw_slice();
     }
 }
 
-impl<T: Component> PackableStorage for PackedStorage<T> {
+impl<L: ArrayLayout<Item = T>, T: Component> PackableStorage for PackingStorage<L, T> {
     fn increment_epoch(&mut self) {
         self.epoch += 1;
     }
 
     fn pack(&mut self, age_threshold: Epoch) -> usize {
-        if size_of::<T>() == 0 {
-            return 0;
-        }
-
         let epoch_threshold = self.epoch.saturating_sub(age_threshold);
+        let moved = L::pack(&mut self.layouts, epoch_threshold);
 
-        let len = self
-            .slices
-            .iter()
-            .zip(self.allocations.iter())
-            .filter(|(_, allocation)| allocation.should_pack(epoch_threshold))
-            .map(|((_, len), _)| *len)
-            .sum();
-
-        unsafe {
-            let packed = Rc::new(RawAlloc::new(len));
-
-            let mut cursor = 0;
-            for (alloc, slice) in self
-                .allocations
-                .iter_mut()
-                .zip(self.slices.iter_mut())
-                .filter(|(allocation, _)| allocation.should_pack(epoch_threshold))
-            {
-                alloc.pack(Rc::clone(&packed), cursor);
-                *slice = alloc.as_raw_slice();
-                cursor += slice.1;
-            }
-
-            cursor
+        for slice_index in 0..self.slices.len() {
+            self.update_slice(slice_index);
         }
+        moved
     }
 
     fn fragmentation(&self) -> f32 {
-        if self.entity_len == 0 {
-            return 0f32;
-        }
-
-        self.allocations
-            .iter()
-            .fold(0f32, |x, y| x + y.estimate_fragmentation())
-            / self.entity_len as f32
+        L::fragmentation(&self.layouts, self.entity_len)
     }
 }
 
-impl<T: Component> Default for PackedStorage<T> {
+impl<L: ArrayLayout<Item = T>, T: Component> Default for PackingStorage<L, T> {
     fn default() -> Self {
         Self {
             index: Vec::new(),
             slices: Vec::new(),
             versions: Vec::new(),
-            allocations: Vec::new(),
+            layouts: Vec::new(),
             entity_len: 0,
             epoch: 0,
         }
     }
 }
 
-impl<T: Component> ComponentStorage<T> for PackedStorage<T> {
+impl<L: 'static + ArrayLayout<Item = T>, T: Component> ComponentStorage<T>
+    for PackingStorage<L, T>
+{
     type Iter<'a> = ComponentIter<'a, T>;
     type IterMut<'a> = ComponentIterMut<'a, T>;
 
@@ -541,7 +637,7 @@ impl<T: Component> ComponentStorage<T> for PackedStorage<T> {
     }
 
     fn len(&self) -> usize {
-        self.allocations.len()
+        self.layouts.len()
     }
 }
 
@@ -584,363 +680,102 @@ impl<'a, T> Iterator for ComponentIterMut<'a, T> {
 
 #[cfg(test)]
 mod test {
-    use super::*;
-
-    fn collect<T: Copy>(slice: ComponentSliceMut<'_, T>) -> Vec<T> {
-        slice.into_iter().map(|x| *x).collect()
-    }
-
-    #[test]
-    fn create_storage() {
-        drop(PackedStorage::<usize>::default());
-    }
-
-    #[test]
-    fn create_zst_storage() {
-        drop(PackedStorage::<()>::default());
-    }
-
-    #[test]
-    fn insert_archetype() {
-        let mut storage = PackedStorage::<usize>::default();
-        storage.insert_archetype(ArchetypeIndex(0), Some(0));
-    }
-
-    #[test]
-    fn insert_zst_archetype() {
-        let mut storage = PackedStorage::<()>::default();
-        storage.insert_archetype(ArchetypeIndex(0), Some(0));
-    }
-
-    #[test]
-    fn insert_components() {
-        let mut storage = PackedStorage::<usize>::default();
-        storage.insert_archetype(ArchetypeIndex(0), Some(0));
-
-        unsafe {
-            let components = vec![1, 2, 3];
-            let ptr = components.as_ptr();
-            storage.extend_memcopy(ArchetypeIndex(0), ptr, 3);
-            std::mem::forget(components);
-
-            let slice = storage.get_mut(ArchetypeIndex(0)).unwrap();
-            assert_eq!(collect(slice), [1usize, 2usize, 3usize]);
-        }
-    }
-
-    #[test]
-    fn insert_zst_components() {
-        let mut storage = PackedStorage::<()>::default();
-        storage.insert_archetype(ArchetypeIndex(0), Some(0));
-
-        unsafe {
-            let components = vec![(), (), ()];
-            let ptr = components.as_ptr();
-            storage.extend_memcopy(ArchetypeIndex(0), ptr, 3);
-            std::mem::forget(components);
-
-            let slice = storage.get_mut(ArchetypeIndex(0)).unwrap();
-            assert_eq!(collect(slice), [(), (), ()]);
-        }
-    }
-
-    #[test]
-    fn swap_remove_first() {
-        let mut storage = PackedStorage::<usize>::default();
-        storage.insert_archetype(ArchetypeIndex(0), Some(0));
-
-        unsafe {
-            let components = vec![1, 2, 3];
-            let ptr = components.as_ptr();
-            storage.extend_memcopy(ArchetypeIndex(0), ptr, 3);
-            std::mem::forget(components);
-        }
-
-        storage.swap_remove(ArchetypeIndex(0), ComponentIndex(0));
-
-        unsafe {
-            let slice = storage.get_mut(ArchetypeIndex(0)).unwrap();
-            assert_eq!(collect(slice), [3usize, 2usize]);
-        }
-    }
-
-    #[test]
-    fn swap_remove_last() {
-        let mut storage = PackedStorage::<usize>::default();
-        storage.insert_archetype(ArchetypeIndex(0), Some(0));
-
-        unsafe {
-            let components = vec![1, 2, 3];
-            let ptr = components.as_ptr();
-            storage.extend_memcopy(ArchetypeIndex(0), ptr, 3);
-            std::mem::forget(components);
-        }
-
-        storage.swap_remove(ArchetypeIndex(0), ComponentIndex(2));
-
-        unsafe {
-            let slice = storage.get_mut(ArchetypeIndex(0)).unwrap();
-            assert_eq!(collect(slice), [1usize, 2usize]);
-        }
-    }
-
-    /// Fragmentation divides by `entity_len`,
-    /// so an empty storage yields NaN (no archetypes: 0/0)
-    /// or infinity (empty loose archetypes: 1/0).
-    #[test]
-    fn fragmentation_of_empty_storage_is_finite() {
-        let no_archetypes = PackedStorage::<usize>::default();
-        assert!(no_archetypes.fragmentation().is_finite());
-
-        let mut storage = PackedStorage::<usize>::default();
-        storage.insert_archetype(ArchetypeIndex(0), Some(0));
-        assert!(storage.fragmentation().is_finite());
-    }
-
-    // ---- Tests checking double drops ----
-
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     };
 
-    /// Component that records how many times it has been dropped, via a per-test counter.
-    ///
-    /// `Component` requires `Send + Sync`, hence the atomic counter.
-    struct DropCounter {
-        _value: u64,
-        drops: Arc<AtomicUsize>,
-    }
+    use super::*;
+    use crate::internals::storage::{make_elements, DropCounter};
 
-    impl Drop for DropCounter {
-        fn drop(&mut self) {
-            self.drops.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    /// Builds `count` droppable elements and returns them as a `ManuallyDrop` array-like vec,
-    /// so tests can memcopy them into a `ComponentVec` without them being dropped.
-    fn make_elements(
-        drops: &Arc<AtomicUsize>,
-        count: usize,
-    ) -> std::mem::ManuallyDrop<Vec<DropCounter>> {
-        std::mem::ManuallyDrop::new(
-            (0..count as u64)
-                .map(|i| {
-                    DropCounter {
-                        _value: i,
-                        drops: Arc::clone(drops),
-                    }
-                })
-                .collect(),
-        )
-    }
-
-    /// Double-drop test: `pack` memcopies the elements into the shared allocation and then overwrites `*self`,
-    /// which used to run `Drop` on the elements that had just been moved.
     #[test]
-    fn pack_does_not_drop_elements() {
+    fn plain_storage_never_moves_anything() {
+        let mut storage = PlainStorage::<usize>::default();
+        storage.insert_archetype(ArchetypeIndex(0), None);
+        let values = [1usize, 2, 3];
+        unsafe { storage.extend_memcopy(ArchetypeIndex(0), values.as_ptr(), 3) };
+
+        assert_eq!(storage.fragmentation(), 0.0);
+        assert_eq!(storage.pack(0), 0);
+    }
+
+    // ---- `Loose` on its own ----
+
+    #[test]
+    fn loose_drops_its_elements_once() {
         let drops = Arc::new(AtomicUsize::new(0));
         {
-            let mut vec = ComponentVec::<DropCounter>::new();
-            let data = make_elements(&drops, 3);
+            let mut loose = Loose::<DropCounter>::new();
+            let mut elements = make_elements(&drops, 5);
             unsafe {
-                vec.extend_memcopy(0, data.as_ptr(), data.len());
-                vec.pack(Rc::new(RawAlloc::new(3)), 0);
+                loose.extend_memcopy(elements.as_ptr(), elements.len());
+                elements.set_len(0);
             }
-            assert_eq!(
-                drops.load(Ordering::SeqCst),
-                0,
-                "pack dropped elements it only moved"
-            );
-            assert_eq!(vec.len(), 3);
+            drop(loose.swap_remove(1));
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            assert_eq!(loose.len(), 4);
         }
+        assert_eq!(drops.load(Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn loose_into_parts_hands_the_elements_over() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut loose = Loose::<DropCounter>::new();
+        let mut elements = make_elements(&drops, 3);
+        unsafe {
+            loose.extend_memcopy(elements.as_ptr(), elements.len());
+            elements.set_len(0);
+        }
+
+        let (raw, len) = loose.into_parts();
+        assert_eq!(len, 3);
         assert_eq!(
             drops.load(Ordering::SeqCst),
-            3,
-            "each element must be dropped exactly once"
+            0,
+            "into_parts dropped elements"
         );
+
+        // Safety: `raw` holds the 3 elements `into_parts` returned.
+        let loose = unsafe { Loose::from_raw_parts(raw, len) };
+        drop(loose);
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
     }
 
-    /// Double-drop test: growing a `Packed` vec moves the elements into a new `Loose` allocation
-    /// and must not drop the old copies.
     #[test]
-    fn grow_from_packed_does_not_drop_elements() {
+    fn loose_from_copy_has_room_for_the_requested_space() {
         let drops = Arc::new(AtomicUsize::new(0));
         {
-            let mut vec = ComponentVec::<DropCounter>::new();
-            let data = make_elements(&drops, 3);
-            unsafe {
-                vec.extend_memcopy(0, data.as_ptr(), data.len());
-                vec.pack(Rc::new(RawAlloc::new(3)), 0);
-            }
-            vec.ensure_capacity(0, 1);
-            assert!(matches!(vec.buffer, Buffer::Loose { .. }));
-            assert_eq!(
-                drops.load(Ordering::SeqCst),
-                0,
-                "grow dropped elements it only moved"
-            );
-            assert_eq!(vec.len(), 3);
-        }
-        assert_eq!(
-            drops.load(Ordering::SeqCst),
-            3,
-            "each element must be dropped exactly once"
-        );
-    }
+            let mut elements = make_elements(&drops, 3);
+            // Safety: the elements are moved into `loose`, and the vec forgets them.
+            let mut loose = unsafe { Loose::from_copy(elements.as_ptr(), 3, 5) };
+            unsafe { elements.set_len(0) };
 
-    /// Double-drop test: re-packing an already packed vec moves it into a new shared allocation.
-    #[test]
-    fn repack_does_not_drop_elements() {
-        let drops = Arc::new(AtomicUsize::new(0));
-        {
-            let mut vec = ComponentVec::<DropCounter>::new();
-            let data = make_elements(&drops, 3);
-            unsafe {
-                vec.extend_memcopy(0, data.as_ptr(), data.len());
-                vec.pack(Rc::new(RawAlloc::new(3)), 0);
-                vec.pack(Rc::new(RawAlloc::new(4)), 1);
-            }
-            assert_eq!(
-                drops.load(Ordering::SeqCst),
-                0,
-                "re-pack dropped elements it only moved"
-            );
-        }
-        assert_eq!(
-            drops.load(Ordering::SeqCst),
-            3,
-            "each element must be dropped exactly once"
-        );
-    }
-
-    /// Double-drop test through the public storage API:
-    /// `pack` followed by a write that forces the packed archetype to become loose again.
-    #[test]
-    fn storage_pack_then_grow_drops_each_element_once() {
-        let drops = Arc::new(AtomicUsize::new(0));
-        {
-            let mut storage = PackedStorage::<DropCounter>::default();
-            storage.insert_archetype(ArchetypeIndex(0), Some(0));
-            let data = make_elements(&drops, 3);
-            unsafe { storage.extend_memcopy(ArchetypeIndex(0), data.as_ptr(), data.len()) };
-
-            storage.pack(0);
+            assert_eq!(loose.len(), 3);
+            assert!(loose.capacity() >= 3 + 5);
+            assert!(!loose.ensure_capacity(5), "from_copy did not leave room");
             assert_eq!(drops.load(Ordering::SeqCst), 0);
-
-            let more = make_elements(&drops, 2);
-            unsafe { storage.extend_memcopy(ArchetypeIndex(0), more.as_ptr(), more.len()) };
-            assert_eq!(drops.load(Ordering::SeqCst), 0);
-            assert_eq!(
-                storage.get(ArchetypeIndex(0)).unwrap().into_iter().count(),
-                5
-            );
+            drop(loose.swap_remove(0));
         }
-        assert_eq!(
-            drops.load(Ordering::SeqCst),
-            5,
-            "each element must be dropped exactly once"
-        );
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
     }
 
-    // ---- Tests checking overflows and leaks ----
-
-    fn loose_capacity<T>(vec: &ComponentVec<T>) -> usize {
-        vec.capacity()
-    }
-
-    /// Overflow test: growing a `Packed` vec allocates `len` elements instead of `new_capacity`, so the
-    /// resulting `Loose` vec has no room for the elements the caller asked for. The following
-    /// `extend_memcopy` then writes past the end of the buffer (heap overflow).
-    ///
-    /// This test checks the capacity invariant only, so it does not itself trigger the overflow.
     #[test]
-    fn packed_grow_provides_requested_capacity() {
-        let mut vec = ComponentVec::<u64>::new();
-        let data = [1u64, 2, 3];
-        unsafe {
-            vec.extend_memcopy(0, data.as_ptr(), data.len());
-            vec.pack(Rc::new(RawAlloc::new(3)), 0);
-        }
-        assert!(matches!(vec.buffer, Buffer::Packed { cap: 3, .. }));
-        assert_eq!(vec.len, 3);
-
-        // Ask for room for one more element (this is what `extend_memcopy` does first).
-        vec.ensure_capacity(0, 1);
-
-        let len = vec.len();
-        let cap = loose_capacity(&vec);
-        assert!(
-            cap - len >= 1,
-            "no room for the requested element after growing: len = {len}, cap = {cap}"
-        );
-        assert_eq!(&*vec, &[1u64, 2, 3]);
+    fn loose_ensure_capacity_reports_growth() {
+        let mut loose = Loose::<u64>::new();
+        assert!(loose.ensure_capacity(4));
+        assert!(loose.capacity() >= 4);
+        assert!(!loose.ensure_capacity(4));
     }
 
-    /// Overflow test: same cause, directly through `grow`.
     #[test]
-    fn packed_grow_allocates_new_capacity() {
-        let mut vec = ComponentVec::<u64>::new();
-        let data = [1u64, 2, 3];
-        unsafe {
-            vec.extend_memcopy(0, data.as_ptr(), data.len());
-            vec.pack(Rc::new(RawAlloc::new(3)), 0);
-        }
-
-        vec.grow(0, 10);
-
-        assert!(
-            loose_capacity(&vec) >= 10,
-            "grow(10) produced capacity {}",
-            loose_capacity(&vec)
-        );
+    fn loose_zst_never_allocates() {
+        let mut loose = Loose::<()>::new();
+        unsafe { loose.extend_memcopy([(), (), ()].as_ptr(), 3) };
+        assert_eq!(loose.len(), 3);
+        loose.swap_remove(0);
+        assert_eq!(loose.len(), 2);
     }
 
-    /// Leak test: the slow path of `transfer_archetype` `mem::forget`s the old source vec.
-    /// That is right for the elements (they were memcopied) but it also leaks the buffer,
-    /// and for a packed vec it leaks an `Rc` reference so the shared allocation is never freed.
-    #[test]
-    fn transfer_archetype_slow_path_does_not_leak_packed_allocation() {
-        fn insert_usizes(
-            storage: &mut PackedStorage<usize>,
-            archetype: ArchetypeIndex,
-            values: &[usize],
-        ) {
-            unsafe { storage.extend_memcopy(archetype, values.as_ptr(), values.len()) };
-        }
-
-        let mut src = PackedStorage::<usize>::default();
-        src.insert_archetype(ArchetypeIndex(0), Some(0));
-        insert_usizes(&mut src, ArchetypeIndex(0), &[1, 2, 3]);
-        src.pack(0);
-
-        // Hold our own reference to the shared allocation so we can observe its refcount.
-        let shared = match &src.allocations[0].buffer {
-            Buffer::Packed { raw, .. } => Rc::clone(raw),
-            Buffer::Loose { .. } => panic!("expected the archetype to be packed"),
-        };
-        assert_eq!(Rc::strong_count(&shared), 2); // the vec + us
-
-        // Destination is non-empty, which forces the memcopy (slow) path.
-        let mut dst = PackedStorage::<usize>::default();
-        dst.insert_archetype(ArchetypeIndex(0), Some(0));
-        insert_usizes(&mut dst, ArchetypeIndex(0), &[10]);
-
-        src.transfer_archetype(ArchetypeIndex(0), ArchetypeIndex(0), &mut dst);
-
-        // The data arrived correctly...
-        unsafe {
-            let slice = dst.get_mut(ArchetypeIndex(0)).unwrap();
-            assert_eq!(collect(slice), [10usize, 1, 2, 3]);
-        }
-        assert_eq!(src.get(ArchetypeIndex(0)).unwrap().into_iter().count(), 0);
-
-        // ...and the source no longer references the shared buffer, so only we do.
-        assert_eq!(
-            Rc::strong_count(&shared),
-            1,
-            "the old source vec was forgotten, leaking its Rc reference"
-        );
-    }
+    crate::internals::storage::storage_tests!(plain, PlainStorage);
 }
