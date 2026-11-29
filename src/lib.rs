@@ -217,6 +217,10 @@ pub mod internals;
 #[cfg(not(feature = "internals"))]
 mod internals;
 
+// Used by the macros of this crate, such as `split_enum!`, to build identifiers.
+#[doc(hidden)]
+pub use paste as __paste;
+
 // public API organized into logical modules
 pub mod dyn_builder;
 pub mod query;

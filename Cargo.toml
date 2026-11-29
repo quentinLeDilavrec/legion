@@ -140,6 +140,10 @@ name = "interleaved"
 required-features = ["strided", "internals"]
 
 [[test]]
+name = "split_enum"
+required-features = ["internals"]
+
+[[test]]
 name = "strided"
 required-features = ["strided", "internals"]
 

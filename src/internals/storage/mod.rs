@@ -25,6 +25,7 @@ pub mod interleaved;
 pub mod packed;
 pub mod raw_alloc;
 pub mod slicevec;
+pub mod split_enum;
 
 /// Contains information about the type of a component.
 #[derive(Copy, Clone)]
