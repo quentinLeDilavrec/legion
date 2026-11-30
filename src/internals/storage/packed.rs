@@ -33,9 +33,11 @@
 //! written against [`ElementLayout`].
 //!
 //! Every layout makes a different concrete storage type. [`Components::get_downcast`] looks a
-//! storage up by `Component::Storage`, which is `PackedStorage` for every type, so a storage with
-//! another layout is reached through the storage traits (or `register_component_raw`), and a
-//! query for its component type would find nothing.
+//! storage up by `Component::Storage`, which is `PackedStorage` for every type. A world gets a
+//! storage with another layout when the source of an insert asks for it, with
+//! [`EntityLayout::register_component_in`](super::archetype::EntityLayout::register_component_in).
+//! It is then reached through the storage traits, and queries, entries and writers panic on its
+//! component type rather than find nothing.
 //!
 //! [`Components::get_downcast`]: super::Components::get_downcast
 

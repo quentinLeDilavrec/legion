@@ -17,7 +17,8 @@ use std::{
 use super::{
     component::{Component, ComponentTypeId},
     component_set::ComponentSet,
-    UnknownComponentStorage,
+    spec::StorageSpec,
+    ComponentStorage, UnknownComponentStorage,
 };
 #[cfg(feature = "events")]
 use crate::internals::event::{Event, Subscriber, Subscribers};
@@ -217,7 +218,8 @@ impl<Id: Copy> Drop for Archetype<Id> {
 #[derive(Default, Debug, Clone)]
 pub struct EntityLayout {
     components: ComponentSet,
-    component_constructors: Vec<fn() -> Box<dyn UnknownComponentStorage>>,
+    /// How to create the storage of each component type, in the order of `components`.
+    storages: Vec<StorageSpec>,
 }
 
 impl EntityLayout {
@@ -232,8 +234,20 @@ impl EntityLayout {
             self.components.insert(ComponentTypeId::of::<T>()),
             "only one component of a given type may be attached to a single entity"
         );
-        self.component_constructors
-            .push(|| Box::new(T::Storage::default()));
+        self.storages.push(StorageSpec::of::<T::Storage>());
+    }
+
+    /// Adds a new component to the layout, stored in a `S` instead of a `T::Storage`.
+    ///
+    /// A world has one storage per component type, so this only works if no archetype of the
+    /// world has a `T` yet, or if what they have is a `S`. Otherwise the world panics when it
+    /// creates the archetype, naming both storages.
+    ///
+    /// Queries, entries and writers only know `T::Storage`: they panic on a component whose
+    /// storage is another type. Reach it through [`Components`](super::Components).
+    pub fn register_component_in<T: Component, S: ComponentStorage<T>>(&mut self) {
+        // Safety: a `ComponentStorage<T>` stores `T`s.
+        unsafe { self.register_component_with(ComponentTypeId::of::<T>(), StorageSpec::of::<S>()) };
     }
 
     /// Adds a new component to the layout.
@@ -246,11 +260,21 @@ impl EntityLayout {
         type_id: ComponentTypeId,
         f: fn() -> Box<dyn UnknownComponentStorage>,
     ) {
+        unsafe { self.register_component_with(type_id, StorageSpec::from_constructor(f)) };
+    }
+
+    /// Adds a new component to the layout, with a [`StorageSpec`] saying how a world creates its
+    /// storage. See [`register_component_in`](Self::register_component_in).
+    ///
+    /// # Safety
+    /// The storage the spec creates must be capable of storing the component type identified by
+    /// `type_id`.
+    pub unsafe fn register_component_with(&mut self, type_id: ComponentTypeId, spec: StorageSpec) {
         assert!(
             self.components.insert(type_id),
             "only one component of a given type may be attached to a single entity"
         );
-        self.component_constructors.push(f);
+        self.storages.push(spec);
     }
 
     /// Returns a slice of component type IDs for the components inside the layout.
@@ -264,10 +288,16 @@ impl EntityLayout {
         &self.components
     }
 
-    /// Returns a slice of storage constructors for each component type in the layout.
-    #[doc(hidden)]
-    pub fn component_constructors(&self) -> &[fn() -> Box<dyn UnknownComponentStorage>] {
-        &self.component_constructors
+    /// Returns how to create the storage of each component type in the layout, in the order of
+    /// [`component_types`](Self::component_types).
+    pub fn storage_specs(&self) -> &[StorageSpec] {
+        &self.storages
+    }
+
+    /// Returns how to create the storage of a component type of the layout.
+    pub fn storage_spec(&self, type_id: ComponentTypeId) -> Option<&StorageSpec> {
+        let index = self.components.types().iter().position(|t| *t == type_id)?;
+        self.storages.get(index)
     }
 
     /// Returns `true` if the layout contains the given component type.

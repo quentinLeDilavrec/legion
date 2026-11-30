@@ -26,7 +26,12 @@
 //!     .install(&mut components);
 //! ```
 //!
-//! This registers one [`InterleavedStorage`] per field type. The storages are separate objects,
+//! In a world, [`register_in`](InterleavedLayout::register_in) puts the group in the
+//! [`EntityLayout`] of an insert, and the world installs the
+//! storages of the whole group when it makes the first archetype with one of the types.
+//!
+//! [`install`](InterleavedLayout::install) registers one [`InterleavedStorage`] per field type
+//! in a [`Components`] directly. The storages are separate objects,
 //! as the rest of legion expects one storage per component type, but they share their
 //! allocations. [`install`](InterleavedLayout::install) lays the fields out in the order they were
 //! declared, like a `repr(C)` tuple, and [`install_sorted`](InterleavedLayout::install_sorted)
@@ -100,10 +105,12 @@ use std::{
 };
 
 use super::{
-    archetype::ArchetypeIndex,
+    archetype::{ArchetypeIndex, EntityLayout},
     component::{Component, ComponentTypeId},
-    next_component_version, ComponentIndex, ComponentMeta, ComponentSlice, ComponentSliceMut,
-    ComponentStorage, Components, UnknownComponentStorage,
+    next_component_version,
+    spec::{StorageInstaller, StorageSpec},
+    ComponentIndex, ComponentMeta, ComponentSlice, ComponentSliceMut, ComponentStorage, Components,
+    UnknownComponentStorage,
 };
 use crate::internals::iter::strided::{Strided, StridedMut};
 
@@ -115,6 +122,7 @@ pub use record::{Padding, PaddingKind, RecordField, RecordLayout};
 type Place = fn(&[(usize, usize)]) -> (Vec<usize>, usize, usize);
 
 /// What the group needs to know about one of its component types.
+#[derive(Clone)]
 struct FieldInfo {
     type_id: ComponentTypeId,
     name: &'static str,
@@ -390,11 +398,15 @@ impl Drop for Shared {
 
 type Constructor = fn(Arc<Shared>, usize) -> Box<dyn UnknownComponentStorage>;
 
+/// Makes the spec of a field's storage, given what installs the group.
+type SpecMaker = fn(StorageInstaller) -> StorageSpec;
+
 /// Declares which component types are stored together, in which order.
 #[derive(Default)]
 pub struct InterleavedLayout {
     fields: Vec<FieldInfo>,
     constructors: Vec<Constructor>,
+    spec_makers: Vec<SpecMaker>,
 }
 
 impl InterleavedLayout {
@@ -431,6 +443,8 @@ impl InterleavedLayout {
         self.fields.push(info);
         self.constructors
             .push(|shared, field| Box::new(InterleavedStorage::<T>::new(shared, field)));
+        self.spec_makers
+            .push(StorageSpec::group::<InterleavedStorage<T>>);
         self
     }
 
@@ -448,6 +462,43 @@ impl InterleavedLayout {
         self.install_with(components, record::place);
     }
 
+    /// Registers the group's component types in an entity layout, so that a world which makes an
+    /// archetype of it creates the group's storages, laid out as [`install`](Self::install) does.
+    ///
+    /// This is how a world gets the group: the first archetype of the world which has one of the
+    /// types installs the storages of all of them, and an archetype which has only some of them
+    /// can then not be written to (see the module docs).
+    ///
+    /// # Panics
+    /// Panics if the layout has no fields, or if `layout` already has one of the types. The world
+    /// panics, when it makes the archetype, if one of the types already has another storage.
+    pub fn register_in(self, layout: &mut EntityLayout) {
+        self.register_with(layout, record::place);
+    }
+
+    /// Like [`register_in`](Self::register_in), for a group laid out as
+    /// [`install_sorted`](Self::install_sorted) does.
+    pub fn register_sorted_in(self, layout: &mut EntityLayout) {
+        self.register_with(layout, record::place_sorted);
+    }
+
+    fn register_with(self, layout: &mut EntityLayout, place: Place) {
+        assert!(
+            !self.fields.is_empty(),
+            "an InterleavedLayout needs at least one field"
+        );
+        let type_ids: Vec<_> = self.fields.iter().map(|field| field.type_id).collect();
+        let spec_makers = self.spec_makers.clone();
+
+        let group = Arc::new(self);
+        let installer: StorageInstaller =
+            Arc::new(move |components| group.install_into(components, place));
+        for (type_id, make) in type_ids.into_iter().zip(spec_makers) {
+            // Safety: the spec makes the `InterleavedStorage` of this very type.
+            unsafe { layout.register_component_with(type_id, make(Arc::clone(&installer))) };
+        }
+    }
+
     /// Like [`install`](Self::install), but puts the most aligned components first in a record,
     /// whatever order they were declared in. Components of equal alignment stay in the order they
     /// were declared in.
@@ -462,6 +513,11 @@ impl InterleavedLayout {
     }
 
     fn install_with(self, components: &mut Components, place: Place) {
+        self.install_into(components, place);
+    }
+
+    /// Creates the storages of the group, with records of their own, in `components`.
+    fn install_into(&self, components: &mut Components, place: Place) {
         assert!(
             !self.fields.is_empty(),
             "an InterleavedLayout needs at least one field"
@@ -469,14 +525,13 @@ impl InterleavedLayout {
         for field in &self.fields {
             assert!(
                 components.get(field.type_id).is_none(),
-                "{} already has a storage",
+                "cannot install the interleaved group: {} already has a storage",
                 field.type_id
             );
         }
 
-        let constructors = self.constructors;
-        let shared = Arc::new(Shared::new(self.fields, place));
-        for (k, construct) in constructors.into_iter().enumerate() {
+        let shared = Arc::new(Shared::new(self.fields.clone(), place));
+        for (k, construct) in self.constructors.iter().enumerate() {
             let type_id = shared.fields[k].type_id;
             components.get_or_insert_with(type_id, || construct(Arc::clone(&shared), k));
         }

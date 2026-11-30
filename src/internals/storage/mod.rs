@@ -25,6 +25,7 @@ pub mod interleaved;
 pub mod packed;
 pub mod raw_alloc;
 pub mod slicevec;
+pub mod spec;
 pub mod split_enum;
 
 /// Contains information about the type of a component.
@@ -131,6 +132,11 @@ pub trait UnknownComponentStorage: Any + Send + Sync {
     /// [`Components::pack`].
     fn as_packable(&mut self) -> Option<&mut dyn PackableStorage> {
         None
+    }
+
+    /// The name of the type of this storage, for error messages.
+    fn storage_name(&self) -> &'static str {
+        std::any::type_name::<Self>()
     }
 
     /// Inserts a new empty component slice for an archetype into this storage.
@@ -661,10 +667,46 @@ impl Components {
         self.storages.get(&type_id).map(|cell| cell.deref())
     }
 
-    /// Returns the storage for the given component type.
+    /// Makes sure the world has a storage for `type_id`, creating it from `spec` if it has none.
+    ///
+    /// # Panics
+    /// Panics if there is a storage which is not of the type `spec` makes (when it knows), or
+    /// if `spec` is an installer which does not register one. Nothing is registered then.
+    pub fn install(&mut self, type_id: ComponentTypeId, spec: &spec::StorageSpec) {
+        match self.storages.get(&type_id) {
+            Some(existing) => spec.check(type_id, &**existing),
+            None => spec.run(type_id, self),
+        }
+    }
+
+    /// Like [`install`](Self::install), and returns the storage.
+    pub fn get_or_install(
+        &mut self,
+        type_id: ComponentTypeId,
+        spec: &spec::StorageSpec,
+    ) -> &mut dyn UnknownComponentStorage {
+        self.install(type_id, spec);
+        self.storages
+            .get_mut(&type_id)
+            .expect("`install` registers the storage")
+            .deref_mut()
+    }
+
+    /// Returns the storage for the given component type, if the world has one.
+    ///
+    /// # Panics
+    /// Panics if the world has a storage for `T` which is not a `T::Storage`: the typed accessors
+    /// (and so queries, entries and writers) only know `Component::Storage`. Silently finding
+    /// nothing would look like there being no such components. Read a storage of another type
+    /// with [`get`](Self::get) and `downcast_ref`.
     pub fn get_downcast<T: Component>(&self) -> Option<&T::Storage> {
         let type_id = ComponentTypeId::of::<T>();
-        self.get(type_id).and_then(|storage| storage.downcast_ref())
+        let storage = self.get(type_id)?;
+        Some(
+            storage
+                .downcast_ref()
+                .unwrap_or_else(|| wrong_storage::<T>(type_id, storage)),
+        )
     }
 
     /// Returns the storage for the given component type.
@@ -675,11 +717,17 @@ impl Components {
         self.storages.get_mut(&type_id).map(|cell| cell.deref_mut())
     }
 
-    /// Returns the storage for the given component type.
+    /// Returns the storage for the given component type, if the world has one.
+    ///
+    /// # Panics
+    /// As [`get_downcast`](Self::get_downcast).
     pub fn get_downcast_mut<T: Component>(&mut self) -> Option<&mut T::Storage> {
         let type_id = ComponentTypeId::of::<T>();
-        self.get_mut(type_id)
-            .and_then(|storage| storage.downcast_mut())
+        let storage = self.get_mut(type_id)?;
+        if !(&*storage as &dyn Any).is::<T::Storage>() {
+            wrong_storage::<T>(type_id, storage);
+        }
+        storage.downcast_mut()
     }
 
     /// Returns a writer for writing to multiple component storages.
@@ -720,6 +768,18 @@ impl std::fmt::Debug for Components {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_list().entries(self.storages.keys()).finish()
     }
+}
+
+#[cold]
+#[inline(never)]
+fn wrong_storage<T: Component>(type_id: ComponentTypeId, found: &dyn UnknownComponentStorage) -> ! {
+    panic!(
+        "component `{type_id}` is stored in a `{}`, not in its `Component::Storage`, a `{}`: \
+         queries, entries and writers only read the latter. Read the storage through \
+         `Components::get` and `downcast_ref`, or keep this component out of them.",
+        found.storage_name(),
+        std::any::type_name::<T::Storage>(),
+    )
 }
 
 /// Describes how to perform a component pack operation.
@@ -781,6 +841,10 @@ impl<'a> MultiMut<'a> {
     /// # Safety
     /// The caller must ensure that each component type is only claimed once, as doing otherwise
     /// may result in mutable aliases of the component storage. This is validated in debug builds.
+    ///
+    /// # Panics
+    /// Panics if the storage of `T` is not a `T::Storage`, as
+    /// [`Components::get_downcast`] does.
     pub unsafe fn claim<T: Component>(&mut self) -> Option<&'a mut T::Storage> {
         let type_id = ComponentTypeId::of::<T>();
         #[cfg(debug_assertions)]
@@ -793,11 +857,15 @@ impl<'a> MultiMut<'a> {
         // by calling claim() multiple times for the same component.
         // However, the caller is responsible for not doing this as part of claim's safety rules.
         // We validate this in debug builds.
-        self.components.storages.get_mut(&type_id).and_then(|cell| {
-            unsafe { Self::extend_lifetime(cell) }
-                .deref_mut()
-                .downcast_mut()
-        })
+        let storage = self
+            .components
+            .storages
+            .get_mut(&type_id)
+            .map(|cell| unsafe { Self::extend_lifetime(cell) }.deref_mut())?;
+        if !(&*storage as &dyn Any).is::<T::Storage>() {
+            wrong_storage::<T>(type_id, storage);
+        }
+        storage.downcast_mut()
     }
 
     /// Claims exclusive access to a component storage.

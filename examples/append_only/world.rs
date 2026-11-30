@@ -1,15 +1,19 @@
 use std::{
     any::{Any, TypeId},
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     hash::Hash,
     mem::ManuallyDrop,
 };
 
+#[cfg(feature = "strided")]
+use legion::internals::storage::interleaved::InterleavedLayout;
 use legion::internals::storage::{
     archetype::{Archetype, ArchetypeIndex, EntityLayout},
     component::{Component, ComponentTypeId},
     index::SearchIndex,
-    ComponentStorage, Components,
+    spec::StorageSpec,
+    split_enum::{EnumStorage, SplitEnum},
+    ComponentStorage, Components, PackOptions, UnknownComponentStorage,
 };
 
 use crate::{
@@ -20,11 +24,12 @@ use crate::{
 /// A group of components inserted together as one entity. Implemented for tuples of up to six
 /// components.
 pub trait Bundle: Sized {
-    /// Adds the bundle's component types to `layout`.
+    /// Adds the bundle's component types to `layout`, each with the storage `choices` has for it,
+    /// or `Component::Storage`.
     ///
     /// # Panics
     /// Panics if the bundle contains the same component type twice.
-    fn register(layout: &mut EntityLayout);
+    fn register(layout: &mut EntityLayout, choices: &StorageChoices);
 
     /// Moves the bundle's components into the storages, at the end of `archetype`'s slices.
     fn write(self, components: &mut Components, archetype: ArchetypeIndex);
@@ -33,21 +38,43 @@ pub trait Bundle: Sized {
     fn find<T: 'static>(&self) -> Option<&T>;
 }
 
+/// The storage the world chose for each component type which does not use `Component::Storage`.
+///
+/// Chosen with [`AppendWorld::store_in`], [`AppendWorld::store_enum`] and
+/// [`AppendWorld::interleave`], before the first entity with the component.
+#[derive(Default)]
+pub struct StorageChoices(HashMap<ComponentTypeId, StorageSpec>);
+
+impl StorageChoices {
+    /// Adds `T` to `layout`, in the storage chosen for it.
+    fn register<T: Component>(&self, layout: &mut EntityLayout) {
+        match self.0.get(&ComponentTypeId::of::<T>()) {
+            // Safety: a choice is only made for the component type its storage stores.
+            Some(spec) => unsafe {
+                layout.register_component_with(ComponentTypeId::of::<T>(), spec.clone());
+            },
+            None => layout.register_component::<T>(),
+        }
+    }
+}
+
+/// Writes through the storage trait, so that it works for whichever storage the component is in.
 fn write_one<T: Component>(components: &mut Components, archetype: ArchetypeIndex, value: T) {
     let storage = components
-        .get_downcast_mut::<T>()
+        .get_mut(ComponentTypeId::of::<T>())
         .expect("a component's storage is created together with its archetype");
     // The storage takes ownership of the bytes, so `value` must not be dropped here.
     let value = ManuallyDrop::new(value);
-    // Safety: `value` is a valid `T`, and it is never used or dropped again.
-    unsafe { storage.extend_memcopy(archetype, std::ptr::from_ref::<T>(&value), 1) };
+    // Safety: `value` is a valid `T`, and it is never used or dropped again. The storage is the
+    // one the layout asked for, which stores `T`.
+    unsafe { storage.extend_memcopy_raw(archetype, std::ptr::from_ref::<T>(&value).cast(), 1) };
 }
 
 macro_rules! impl_bundle {
     ($($t:ident),+) => {
         impl<$($t: Component),+> Bundle for ($($t,)+) {
-            fn register(layout: &mut EntityLayout) {
-                $( layout.register_component::<$t>(); )+
+            fn register(layout: &mut EntityLayout, choices: &StorageChoices) {
+                $( choices.register::<$t>(layout); )+
             }
 
             #[allow(non_snake_case)]
@@ -170,6 +197,7 @@ pub struct AppendWorld {
     search: SearchIndex,
     globals: Vec<Box<dyn GlobalComponent>>,
     frozen: HashSet<ComponentTypeId>,
+    choices: StorageChoices,
 }
 
 impl AppendWorld {
@@ -210,6 +238,68 @@ impl AppendWorld {
         self.frozen.insert(ComponentTypeId::of::<T>());
     }
 
+    /// Keeps component `T` in a `S` instead of in `T::Storage`.
+    ///
+    /// Any storage of `T`s will do, such as `PlainStorage<T>`: one array per archetype which is
+    /// never rearranged. Read it with [`get_in`](Self::get_in).
+    ///
+    /// # Panics
+    /// Panics if an entity already has a `T`: a component type has one storage, for good.
+    pub fn store_in<T: Component, S: ComponentStorage<T>>(&mut self) {
+        self.choose(ComponentTypeId::of::<T>(), StorageSpec::of::<S>());
+    }
+
+    /// Keeps the enum `E` in an [`EnumStorage`], which stores the variants of a stable archetype
+    /// in columns of their own once [`pack`](Self::pack) finds it worth it. Read it with
+    /// [`get_enum`](Self::get_enum).
+    ///
+    /// # Panics
+    /// Panics if an entity already has an `E`.
+    pub fn store_enum<E: SplitEnum>(&mut self) {
+        self.choose(
+            ComponentTypeId::of::<E>(),
+            StorageSpec::of::<EnumStorage<E>>(),
+        );
+    }
+
+    /// Keeps the component types of `group` together, in records with one slot for each. Read
+    /// them with [`get_in`](Self::get_in) and `InterleavedStorage`.
+    ///
+    /// An archetype which has some of the types must have all of them, or writing to it panics.
+    ///
+    /// # Panics
+    /// Panics if an entity already has one of the types, or the group has none.
+    #[cfg(feature = "strided")]
+    pub fn interleave(&mut self, group: InterleavedLayout) {
+        let mut scratch = EntityLayout::new();
+        group.register_in(&mut scratch);
+        for (type_id, spec) in scratch
+            .component_types()
+            .iter()
+            .zip(scratch.storage_specs())
+        {
+            self.choose(*type_id, spec.clone());
+        }
+    }
+
+    fn choose(&mut self, type_id: ComponentTypeId, spec: StorageSpec) {
+        assert!(
+            !self
+                .archetypes
+                .iter()
+                .any(|archetype| archetype.layout().has_component_by_id(type_id)),
+            "`{type_id}` already has a storage: choose it before the first entity which has it"
+        );
+        assert!(
+            !self
+                .globals
+                .iter()
+                .any(|global| global.component_type() == type_id),
+            "`{type_id}` is global, which keeps it in its ordinary storage"
+        );
+        self.choices.0.insert(type_id, spec);
+    }
+
     /// Returns `true` if `T` has been frozen.
     pub fn is_frozen<T: Component>(&self) -> bool {
         self.frozen.contains(&ComponentTypeId::of::<T>())
@@ -222,7 +312,7 @@ impl AppendWorld {
     /// that every one of them has a key.
     fn push_entity<B: Bundle>(&mut self, bundle: B) -> AppendId {
         let mut layout = EntityLayout::new();
-        B::register(&mut layout);
+        B::register(&mut layout, &self.choices);
 
         // Globals the bundle does not provide are filled in with their default afterwards.
         let mut defaulted = Vec::new();
@@ -294,6 +384,10 @@ impl AppendWorld {
             "component is already global"
         );
         assert!(
+            !self.choices.0.contains_key(&type_id),
+            "a component kept in a chosen storage cannot be global"
+        );
+        assert!(
             !self
                 .archetypes
                 .iter()
@@ -336,6 +430,70 @@ impl AppendWorld {
     pub fn get<T: Component>(&self, id: AppendId) -> Option<&T> {
         let storage = self.components.get_downcast::<T>()?;
         storage.get(id.archetype())?.into_get(id.index())
+    }
+
+    /// Returns the entity's `T`, kept in a `S`. See [`store_in`](Self::store_in).
+    ///
+    /// # Panics
+    /// Panics if the world keeps `T` in a storage which is not a `S`.
+    pub fn get_in<T: Component, S: ComponentStorage<T>>(&self, id: AppendId) -> Option<&T> {
+        let storage = self.storage_as::<S>(ComponentTypeId::of::<T>())?;
+        storage.get(id.archetype())?.into_get(id.index())
+    }
+
+    /// Returns a view of the entity's enum `E`. See [`store_enum`](Self::store_enum).
+    ///
+    /// # Panics
+    /// Panics if the world keeps `E` in another storage than an `EnumStorage`.
+    pub fn get_enum<E: SplitEnum>(&self, id: AppendId) -> Option<E::Ref<'_>> {
+        let storage = self.storage_as::<EnumStorage<E>>(ComponentTypeId::of::<E>())?;
+        storage.get(id.archetype())?.get(id.index())
+    }
+
+    /// Iterates over views of every `E` in the world with its entity's ID.
+    ///
+    /// # Panics
+    /// As [`get_enum`](Self::get_enum).
+    pub fn iter_enum<E: SplitEnum>(&self) -> impl Iterator<Item = (AppendId, E::Ref<'_>)> + '_ {
+        let storage = self.storage_as::<EnumStorage<E>>(ComponentTypeId::of::<E>());
+        self.archetypes.iter().flat_map(move |archetype| {
+            let index = archetype.index();
+            let elements = storage.and_then(|storage| storage.get(index));
+            (0..elements.map_or(0, |elements| elements.len())).map(move |i| {
+                let view = elements.and_then(|elements| elements.get(i));
+                (
+                    AppendId::new(index, i),
+                    view.expect("the index is within the archetype"),
+                )
+            })
+        })
+    }
+
+    /// Rearranges the storages which can be, such as splitting the enums of archetypes which have
+    /// not been written for a while. Entity IDs and positions do not change.
+    pub fn pack(&mut self, options: PackOptions) {
+        self.components.pack(&options);
+    }
+
+    /// The world's storage of component `T`, as the type `S`, to use what only `S` has, such as
+    /// an `EnumStorage`'s `buffer`.
+    ///
+    /// # Panics
+    /// Panics if the storage of `T` is not a `S`.
+    pub fn storage<T: Component, S: UnknownComponentStorage>(&self) -> Option<&S> {
+        self.storage_as::<S>(ComponentTypeId::of::<T>())
+    }
+
+    /// The storage of a component type, if it has one, as the type `S`.
+    fn storage_as<S: UnknownComponentStorage>(&self, type_id: ComponentTypeId) -> Option<&S> {
+        let storage = self.components.get(type_id)?;
+        Some(storage.downcast_ref::<S>().unwrap_or_else(|| {
+            panic!(
+                "component `{type_id}` is stored in a `{}`, not in a `{}`",
+                storage.storage_name(),
+                std::any::type_name::<S>()
+            )
+        }))
     }
 
     /// Returns the entity's `T` mutably.
@@ -427,13 +585,9 @@ impl AppendWorld {
         let index =
             ArchetypeIndex(u32::try_from(self.archetypes.len()).expect("too many archetypes"));
         self.search.push(layout.component_set());
-        for (type_id, constructor) in layout
-            .component_types()
-            .iter()
-            .zip(layout.component_constructors())
-        {
+        for (type_id, spec) in layout.component_types().iter().zip(layout.storage_specs()) {
             self.components
-                .get_or_insert_with(*type_id, constructor)
+                .get_or_install(*type_id, spec)
                 .insert_archetype(index, None);
         }
         self.archetypes.push(Archetype::new(index, layout));

@@ -9,7 +9,8 @@ use crate::internals::{
     storage::{
         archetype::{Archetype, EntityLayout},
         component::{Component, ComponentTypeId},
-        ComponentStorage, Components, UnknownComponentStorage,
+        spec::StorageSpec,
+        ComponentStorage, Components,
     },
     subworld::ComponentAccess,
     world::World,
@@ -462,10 +463,11 @@ impl<'a> Entry<'a> {
         }
 
         let target_arch = {
+            let add_specs = [StorageSpec::of::<T::Storage>()];
             let mut source = DynamicArchetype {
                 base: Arc::clone(self.world.archetypes()[self.location.archetype()].layout()),
                 add: &[ComponentTypeId::of::<T>()],
-                add_constructors: &[|| Box::new(T::Storage::default())],
+                add_specs: &add_specs,
                 remove: &[],
             };
             self.world.get_archetype_for_components(&mut source)
@@ -497,7 +499,7 @@ impl<'a> Entry<'a> {
             let mut source = DynamicArchetype {
                 base: Arc::clone(self.world.archetypes()[self.location.archetype()].layout()),
                 add: &[],
-                add_constructors: &[],
+                add_specs: &[],
                 remove: &[ComponentTypeId::of::<T>()],
             };
             self.world.get_archetype_for_components(&mut source)
@@ -517,7 +519,7 @@ impl<'a> Entry<'a> {
 struct DynamicArchetype<'a> {
     base: Arc<EntityLayout>,
     add: &'a [ComponentTypeId],
-    add_constructors: &'a [fn() -> Box<dyn UnknownComponentStorage>],
+    add_specs: &'a [StorageSpec],
     remove: &'a [ComponentTypeId],
 }
 
@@ -542,18 +544,20 @@ impl<'a> ArchetypeSource for DynamicArchetype<'a> {
     }
     fn layout(&mut self) -> EntityLayout {
         let mut layout = EntityLayout::new();
-        for (type_id, constructor) in self
+        for (type_id, spec) in self
             .base
             .component_types()
             .iter()
-            .zip(self.base.component_constructors())
+            .zip(self.base.storage_specs())
         {
             if !self.remove.contains(type_id) {
-                unsafe { layout.register_component_raw(*type_id, *constructor) };
+                // Safety: the spec made the storage of this type in the base layout.
+                unsafe { layout.register_component_with(*type_id, spec.clone()) };
             }
         }
-        for (type_id, constructor) in self.add.iter().zip(self.add_constructors.iter()) {
-            unsafe { layout.register_component_raw(*type_id, *constructor) };
+        for (type_id, spec) in self.add.iter().zip(self.add_specs) {
+            // Safety: the spec is the one of the component type it is added for.
+            unsafe { layout.register_component_with(*type_id, spec.clone()) };
         }
         layout
     }

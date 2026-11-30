@@ -149,6 +149,10 @@ name = "split_enum"
 required-features = ["internals"]
 
 [[test]]
+name = "storage_specs"
+required-features = ["internals"]
+
+[[test]]
 name = "strided"
 required-features = ["strided", "internals"]
 

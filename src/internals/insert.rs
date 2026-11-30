@@ -110,6 +110,11 @@ impl<'a> ArchetypeWriter<'a> {
 
 impl<'a> Drop for ArchetypeWriter<'a> {
     fn drop(&mut self) {
+        // A panic while writing (such as a component with an unexpected storage) leaves components
+        // unclaimed, and a second panic would abort the process instead of reporting the first.
+        if std::thread::panicking() {
+            return;
+        }
         assert_eq!(
             self.claimed.count_ones() as usize,
             self.archetype.layout().component_types().len()
@@ -206,6 +211,17 @@ pub trait ArchetypeSource {
 
     /// Constructs a new entity layout.
     fn layout(&mut self) -> EntityLayout;
+
+    /// Returns `true` if the layout asks for storages other than `Component::Storage`.
+    ///
+    /// A world only looks at the storages of a layout when it makes an archetype from it. A
+    /// source which returns `true` also has them checked against the archetype it finds when
+    /// there already is one, so that a source which chooses a storage cannot be silently given
+    /// another. That costs building the layout on every insert, which is why it is not the
+    /// default.
+    fn chooses_storages(&self) -> bool {
+        false
+    }
 }
 
 /// Describes a type which can write entity components into a world.

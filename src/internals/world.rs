@@ -425,13 +425,32 @@ impl World {
     ) -> ArchetypeIndex {
         let index = self.index.search(&components.filter()).next();
         if let Some(index) = index {
+            if components.chooses_storages() {
+                // The archetype exists, so its storages do: this only checks them.
+                self.install_storages(&components.layout());
+            }
             index
         } else {
             self.insert_archetype(components.layout())
         }
     }
 
+    /// Creates the storages a layout asks for, for the component types the world has none for,
+    /// and checks that the world's storage of the others is what the layout asks for.
+    ///
+    /// # Panics
+    /// Panics if one is not, or an installer fails. Nothing else is touched by then.
+    fn install_storages(&mut self, layout: &EntityLayout) {
+        for (type_id, spec) in layout.component_types().iter().zip(layout.storage_specs()) {
+            self.components.install(*type_id, spec);
+        }
+    }
+
     fn insert_archetype(&mut self, layout: EntityLayout) -> ArchetypeIndex {
+        // Create the storages first: this panics if the layout asks for a storage which is not the
+        // one the world has for a component type, and nothing has been touched yet by then.
+        self.install_storages(&layout);
+
         // create and insert new archetype
         self.index.push(layout.component_set());
         let arch_index = ArchetypeIndex(self.archetypes.len() as u32);
@@ -474,15 +493,10 @@ impl World {
             let group = &mut self.groups[*group_index];
             let index = group.try_insert(arch_index, archetype);
             for type_id in component_types {
-                let storage = self.components.get_or_insert_with(*type_id, || {
-                    let index = archetype
-                        .layout()
-                        .component_types()
-                        .iter()
-                        .position(|t| t == type_id)
-                        .unwrap();
-                    archetype.layout().component_constructors()[index]()
-                });
+                let storage = self
+                    .components
+                    .get_mut(*type_id)
+                    .expect("the storage was installed above");
                 storage.insert_archetype(arch_index, index);
             }
         }
@@ -544,6 +558,10 @@ impl World {
                 .matches_layout(arch.layout().component_types())
                 .is_pass()
         }) {
+            // The storages move with the components: this world must keep its components in
+            // the same kind of storage as the source, or have none yet. Say so before moving.
+            self.install_storages(src_arch.layout());
+
             // find conflicts, and remove the existing entity, to be replaced with that defined in the source
             for src_entity in src_arch.entities() {
                 self.remove(*src_entity);
@@ -661,6 +679,7 @@ impl World {
         }) {
             // construct the destination entity layout
             let layout = merger.convert_layout((**src_arch.layout()).clone());
+            self.install_storages(&layout);
 
             // find or construct the destination archetype
             let dst_arch_index = if !M::prefers_new_archetype() || src_arch.entities().len() < 32 {
@@ -1163,6 +1182,7 @@ impl Merger for Duplicate {
         let mut layout = EntityLayout::new();
         for src_type in source_layout.component_types() {
             if let Some((dst_type, constructor, _)) = self.duplicate_fns.get(src_type) {
+                // Safety: the constructor was registered for the destination type.
                 unsafe { layout.register_component_raw(*dst_type, *constructor) };
             }
         }

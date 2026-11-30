@@ -21,6 +21,8 @@ mod index;
 mod world;
 
 #[cfg(test)]
+mod storage_tests;
+#[cfg(test)]
 mod tests;
 
 use index::UniqueIndex;
