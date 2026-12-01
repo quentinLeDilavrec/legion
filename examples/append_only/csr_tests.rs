@@ -45,12 +45,10 @@ fn lists(count: u32) -> Vec<Vec<u32>> {
 
 #[test]
 fn the_lists_are_offsets_and_one_flat_array() {
-    let (mut world, mut index) = csr_world();
-    for (i, list) in [vec![1, 2], vec![], vec![3], vec![4, 5, 6]]
-        .into_iter()
-        .enumerate()
-    {
-        add(&mut world, &mut index, i as u64, list);
+    let mut world = AppendWorld::default();
+    world.store_csr::<u32>();
+    for list in [vec![1u32, 2], vec![], vec![3], vec![4, 5, 6]] {
+        world.insert((list,));
     }
 
     let graph = world.csr::<u32>(ArchetypeIndex(0)).unwrap();
@@ -74,12 +72,12 @@ fn an_empty_archetype_has_the_one_offset() {
 
 #[test]
 fn lists_of_every_length_read_back_by_id() {
-    let (mut world, mut index) = csr_world();
+    let mut world = AppendWorld::default();
+    world.store_csr::<u32>();
     let expected = lists(40);
     let ids: Vec<_> = expected
         .iter()
-        .enumerate()
-        .map(|(i, list)| add(&mut world, &mut index, i as u64, list.clone()))
+        .map(|list| world.insert((list.clone(),)))
         .collect();
 
     for (id, list) in ids.iter().zip(&expected) {
@@ -154,6 +152,219 @@ fn archetypes_have_offsets_of_their_own() {
         [0, 3, 5]
     );
     assert_eq!(world.csr::<u32>(b.archetype()).unwrap().offsets(), [0, 1]);
+}
+
+// ---- Without a key ----
+
+/// A graph needs no index: a node is its position, and an edge is that position.
+#[test]
+fn a_graph_needs_no_key_or_map() {
+    let mut world = AppendWorld::default();
+    world.store_csr::<u32>();
+
+    // Node i points at older nodes only, by number.
+    let nodes: Vec<_> = (0..100u32)
+        .map(|i| world.insert(((i.saturating_sub(3)..i).rev().collect::<Vec<u32>>(),)))
+        .collect();
+
+    for (i, id) in nodes.iter().enumerate() {
+        assert_eq!(
+            (id.archetype().0, id.index()),
+            (0, i),
+            "the ID is the number"
+        );
+    }
+    // Walk the graph from the last node along its first edge, reading the flat arrays only.
+    let graph = world.csr::<u32>(ArchetypeIndex(0)).unwrap();
+    let (offsets, edges) = (graph.offsets(), graph.values());
+    let mut node = 99usize;
+    let mut path = vec![node];
+    while offsets[node] < offsets[node + 1] {
+        node = edges[offsets[node] as usize] as usize;
+        path.push(node);
+    }
+    assert_eq!(
+        path.len(),
+        100,
+        "each node's first edge is the node just before it"
+    );
+    assert_eq!(world.get_csr::<u32>(nodes[5]), Some(&[4, 3, 2][..]));
+}
+
+/// Nothing is deduplicated: two identical nodes are two nodes.
+#[test]
+fn an_unkeyed_insert_does_not_deduplicate() {
+    let mut world = AppendWorld::default();
+    world.store_csr::<u32>();
+
+    let a = world.insert((vec![1u32],));
+    let b = world.insert((vec![1u32],));
+
+    assert_ne!(a, b);
+    assert_eq!(world.len(), 2);
+}
+
+/// Keyed and unkeyed entities share a world, and an archetype: only the keyed ones are in an
+/// index.
+#[test]
+fn keyed_and_unkeyed_entities_share_a_world() {
+    let mut world = AppendWorld::default();
+    world.store_csr::<u32>();
+    world.freeze::<Vec<u32>>();
+    let mut index = UniqueIndex::<Vec<u32>>::new();
+
+    let loose = world.insert((vec![1u32, 2],));
+    let keyed = world.insert_unique(&mut index, (vec![1u32, 2],), |key| {
+        key.get::<Vec<u32>>().clone()
+    });
+
+    // The index never saw the first one, so the same list is a new entity for it.
+    assert!(keyed.is_new());
+    assert_ne!(keyed.id(), loose);
+    assert_eq!(index.get(&vec![1u32, 2]), Some(keyed.id()));
+    assert_eq!(index.len(), 1);
+    assert_eq!(
+        world.get_csr::<u32>(loose),
+        world.get_csr::<u32>(keyed.id())
+    );
+}
+
+// ---- Several archetypes ----
+
+fn pos() -> Pos {
+    Pos { x: 0.0, y: 0.0 }
+}
+
+/// Nodes with a position and nodes without are different archetypes, and every archetype has
+/// its own offsets and its own indexes: a `u32` edge could be a node of either.
+#[test]
+fn a_u32_edge_is_a_position_in_one_archetype_only() {
+    let mut world = AppendWorld::default();
+    world.store_csr::<u32>();
+    let plain = world.insert((Vec::<u32>::new(),));
+    let placed = world.insert((vec![0u32], pos()));
+
+    // Both are the first node of their archetype, and the edge `0` of the second one names...
+    assert_eq!((plain.index(), placed.index()), (0, 0));
+    assert_ne!(plain.archetype(), placed.archetype());
+    // ...either of them: nothing says which, and nothing can check it.
+    assert_eq!(world.get_csr::<u32>(placed), Some(&[0][..]));
+    assert_eq!(world.archetype_count(), 2);
+}
+
+/// Edges which cross archetypes are `AppendId`s, which name an archetype too.
+#[test]
+fn edges_between_archetypes_are_ids() {
+    let mut world = AppendWorld::default();
+    world.store_csr::<AppendId>();
+    // Interleaved kinds: 0 is plain, 1 placed, 2 plain, 3 placed. Each points back.
+    let a0 = world.insert((Vec::<AppendId>::new(),));
+    let b0 = world.insert((vec![a0], pos()));
+    let a1 = world.insert((vec![b0],));
+    let b1 = world.insert((vec![a1, b0], pos()));
+
+    assert_eq!(world.archetype_count(), 2);
+    // Walk everything reachable from `b1`, across both archetypes.
+    let mut seen = vec![b1];
+    let mut next = 0;
+    while next < seen.len() {
+        for edge in world.get_csr::<AppendId>(seen[next]).unwrap() {
+            if !seen.contains(edge) {
+                seen.push(*edge);
+            }
+        }
+        next += 1;
+    }
+    seen.sort();
+    let mut expected = vec![a0, b0, a1, b1];
+    expected.sort();
+    assert_eq!(seen, expected);
+    // Each archetype has its own CSR block.
+    assert_eq!(
+        world.csr::<AppendId>(a0.archetype()).unwrap().offsets(),
+        [0, 0, 1]
+    );
+    assert_eq!(
+        world.csr::<AppendId>(b0.archetype()).unwrap().offsets(),
+        [0, 1, 3]
+    );
+}
+
+/// A dense numbering puts the archetypes one after the other.
+#[test]
+fn a_dense_index_numbers_every_entity_once() {
+    let mut world = AppendWorld::default();
+    world.store_csr::<AppendId>();
+    let a0 = world.insert((Vec::<AppendId>::new(),));
+    let b0 = world.insert((vec![a0], pos()));
+    let a1 = world.insert((vec![b0],));
+    let b1 = world.insert((vec![a1, b0], pos()));
+    let ids = [a0, a1, b0, b1];
+
+    let dense = world.dense_index();
+
+    assert_eq!(dense.len(), 4);
+    for (n, id) in ids.iter().enumerate() {
+        assert_eq!(dense.number(*id), Some(n), "{id}");
+        assert_eq!(dense.id(n), Some(*id));
+    }
+    assert_eq!(dense.id(4), None);
+    assert_eq!(dense.number(AppendId::from_u64((7 << 32) | 3)), None);
+
+    // Use it for what it is for: the in-degree of every node, in one array.
+    let mut cited = vec![0u32; dense.len()];
+    for archetype in 0..world.archetype_count() {
+        let graph = world
+            .csr::<AppendId>(ArchetypeIndex(archetype as u32))
+            .unwrap();
+        for edge in graph.values() {
+            cited[dense.number(*edge).unwrap()] += 1;
+        }
+    }
+    assert_eq!(cited, [1, 1, 2, 0], "a0, a1, b0, b1");
+}
+
+/// The numbering stays dense when a component is added to the whole world, which rebuilds the
+/// archetypes: three entities in three archetypes get 0, 1 and 2.
+#[test]
+fn a_dense_index_is_dense_after_add_global() {
+    let mut world = AppendWorld::default();
+    world.store_csr::<u32>();
+    let a = world.insert((vec![1u32],));
+    let b = world.insert((vec![2u32], pos()));
+    world.add_global(crate::Color::default());
+    let c = world.insert((vec![3u32], pos(), crate::Color::default()));
+
+    let dense = world.dense_index();
+
+    let numbers: Vec<_> = [a, b, c]
+        .iter()
+        .map(|id| dense.number(*id).unwrap())
+        .collect();
+    let mut sorted = numbers.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted, [0, 1, 2], "dense, with no gaps and no repeats");
+    for id in [a, b, c] {
+        assert_eq!(dense.id(dense.number(id).unwrap()), Some(id));
+    }
+}
+
+/// The numbering does not outlive an insert, which would shift it: that is a borrow error. This
+/// shows the shift the borrow protects from.
+#[test]
+fn numbers_shift_when_an_earlier_archetype_grows() {
+    let mut world = AppendWorld::default();
+    world.store_csr::<u32>();
+    world.insert((Vec::<u32>::new(),));
+    let placed = world.insert((Vec::<u32>::new(), pos()));
+    let before = world.dense_index().number(placed).unwrap();
+
+    world.insert((Vec::<u32>::new(),)); // the first archetype grows
+
+    let after = world.dense_index().number(placed).unwrap();
+    assert_eq!(after, before + 1);
+    assert_eq!(placed.index(), 0, "the ID did not change");
 }
 
 // ---- With the rest of the world ----

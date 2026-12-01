@@ -179,6 +179,47 @@ impl<B: Bundle> KeyView<'_, B> {
     }
 }
 
+/// A dense numbering of the entities of an [`AppendWorld`], valid while it is borrowed. See
+/// [`AppendWorld::dense_index`].
+pub struct DenseIndex<'w> {
+    world: &'w AppendWorld,
+    /// `bases[a]..bases[a + 1]` are the numbers of the entities of archetype `a`.
+    bases: Vec<usize>,
+}
+
+impl DenseIndex<'_> {
+    /// The number of entities.
+    pub fn len(&self) -> usize {
+        self.bases[self.bases.len() - 1]
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The number of an entity, or `None` if the world has no such entity.
+    pub fn number(&self, id: AppendId) -> Option<usize> {
+        self.world
+            .contains(id)
+            .then(|| self.bases[id.archetype().0 as usize] + id.index())
+    }
+
+    /// The entity with a number, or `None` if it is `len()` or more.
+    pub fn id(&self, number: usize) -> Option<AppendId> {
+        if number >= self.len() {
+            return None;
+        }
+        // The last base which is not after `number` starts the archetype it is in. (This world
+        // makes an archetype when it gets its first entity, so none is empty. Were one to be,
+        // its base would repeat, and the last of the repeats is the one with entities.)
+        let archetype = self.bases.partition_point(|base| *base <= number) - 1;
+        Some(AppendId::new(
+            ArchetypeIndex(archetype as u32),
+            number - self.bases[archetype],
+        ))
+    }
+}
+
 /// A minimal append-only world.
 ///
 /// - **Entities are never removed or moved**, so an [`AppendId`] encodes the entity's location
@@ -228,6 +269,25 @@ impl AppendWorld {
         self.archetypes
             .iter()
             .flat_map(|archetype| archetype.entities().iter().copied())
+    }
+
+    /// A dense numbering of the entities, `0..len()`, for algorithms which want plain arrays
+    /// indexed by entity, such as the in-degree of every node of a graph.
+    ///
+    /// An [`AppendId`] is not that number: it is a position inside *one archetype*, and entities
+    /// of different archetypes share indexes. Numbering them all means putting the archetypes one
+    /// after the other, and every entity added to an archetype shifts the ones after it. So the
+    /// numbering borrows the world: it can be used for as long as no entity is inserted, which
+    /// the borrow checker enforces, and not afterwards. IDs are what to keep.
+    pub fn dense_index(&self) -> DenseIndex<'_> {
+        let mut bases = Vec::with_capacity(self.archetypes.len() + 1);
+        let mut total = 0;
+        bases.push(0);
+        for archetype in &self.archetypes {
+            total += archetype.entities().len();
+            bases.push(total);
+        }
+        DenseIndex { world: self, bases }
     }
 
     /// Declares component `T` immutable, for good.
@@ -344,9 +404,11 @@ impl AppendWorld {
     /// Inserts an entity and returns its ID. Any global component the bundle does not contain is
     /// added with its default value.
     ///
-    /// Not public: entities enter the world through [`insert_unique`](Self::insert_unique), so
-    /// that every one of them has a key.
-    fn push_entity<B: Bundle>(&mut self, bundle: B) -> AppendId {
+    /// This is the insert for entities nobody looks up by anything but their ID, such as the nodes
+    /// of a graph: the ID is the position, so there is no map from a key to it, and nothing is
+    /// deduplicated. Use [`insert_unique`](Self::insert_unique) for entities with a key. Both can
+    /// be used on one world, and an entity inserted here is in no index.
+    pub fn insert<B: Bundle>(&mut self, bundle: B) -> AppendId {
         let mut layout = EntityLayout::new();
         B::register(&mut layout, &self.choices);
 
@@ -394,7 +456,7 @@ impl AppendWorld {
             bundle: &bundle,
             frozen: &self.frozen,
         });
-        index.get_or_insert_with(key, || self.push_entity(bundle))
+        index.get_or_insert_with(key, || self.insert(bundle))
     }
 
     /// Adds component `T` to every entity, existing and future, without changing any ID.

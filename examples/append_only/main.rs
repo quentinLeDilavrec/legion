@@ -142,6 +142,70 @@ fn main() {
     }
 
     citation_graph();
+    two_kinds_of_node();
+}
+
+/// The same idea with nodes in several archetypes: some have a position, some do not.
+///
+/// A `u32` would no longer say which node an edge means, as the first node of each archetype is
+/// number 0, so edges are `AppendId`s, 8 bytes each. For arrays indexed by node, a dense
+/// numbering puts the archetypes one after the other, and holds the world borrowed so that
+/// inserting cannot shift it.
+fn two_kinds_of_node() {
+    use id::AppendId;
+
+    let mut world = AppendWorld::default();
+    world.store_csr::<AppendId>();
+
+    let mut nodes: Vec<AppendId> = Vec::new();
+    for i in 0..1000usize {
+        // Each node points at a few earlier ones, whichever kind they are.
+        let edges: Vec<AppendId> = [1, 3, 7]
+            .into_iter()
+            .filter(|back| *back <= i)
+            .map(|back| nodes[i - back])
+            .collect();
+        nodes.push(if i % 3 == 0 {
+            world.insert((
+                edges,
+                Pos {
+                    x: i as f32,
+                    y: 0.0,
+                },
+            ))
+        } else {
+            world.insert((edges,))
+        });
+    }
+
+    let dense = world.dense_index();
+    let mut cited = vec![0u32; dense.len()];
+    let mut edge_count = 0;
+    for archetype in 0..world.archetype_count() {
+        let graph = world
+            .csr::<AppendId>(legion::internals::storage::archetype::ArchetypeIndex(
+                archetype as u32,
+            ))
+            .expect("every archetype has the component");
+        edge_count += graph.values().len();
+        for edge in graph.values() {
+            cited[dense.number(*edge).expect("edges name existing nodes")] += 1;
+        }
+    }
+    let most = (0..cited.len())
+        .max_by_key(|n| cited[*n])
+        .expect("there are nodes");
+    println!(
+        "\ntwo kinds of node: {} nodes in {} archetypes, {edge_count} edges",
+        dense.len(),
+        world.archetype_count(),
+    );
+    println!(
+        "most cited: node {} ({}), {} times",
+        most,
+        dense.id(most).expect("it exists"),
+        cited[most]
+    );
 }
 
 /// Lists of variable length, one per entity, stored as a CSR graph.
@@ -149,11 +213,12 @@ fn main() {
 /// Paper `i` cites a few older papers, so the graph has no cycle. The world never removes
 /// anything, which is what lets the lists be `n + 1` offsets and one flat array of citations,
 /// with no heap block per paper. Algorithms can then read them as the plain slices they are.
+///
+/// Nothing here is looked up by anything but its position, so there is no key, no index and no
+/// map: the ID of a paper *is* its number, and a citation is that number.
 fn citation_graph() {
     let mut world = AppendWorld::default();
     world.store_csr::<u32>();
-    world.freeze::<ExternalId>();
-    let mut papers = UniqueIndex::<ExternalId>::new();
 
     const PAPERS: u32 = 10_000;
     for i in 0..PAPERS {
@@ -163,9 +228,8 @@ fn citation_graph() {
             .take_while(|back| *back <= i % 40)
             .map(|back| i - back)
             .collect();
-        world.insert_unique(&mut papers, (ExternalId(u64::from(i)), cites), |key| {
-            *key.get::<ExternalId>()
-        });
+        let id = world.insert((cites,));
+        assert_eq!(id.index(), i as usize, "the ID is the paper's number");
     }
 
     let graph = world

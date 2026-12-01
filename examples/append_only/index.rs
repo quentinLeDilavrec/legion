@@ -54,8 +54,10 @@ impl Inserted {
 ///   immutable with [`AppendWorld::freeze`](crate::world::AppendWorld::freeze);
 /// - the world refuses to mutate a frozen component, and freezing cannot be undone.
 ///
-/// The index only contains the entities inserted through it. Every entity enters the world
-/// through some index, but an entity inserted through one index is not in the others.
+/// The index only contains the entities inserted through it. An entity inserted through one
+/// index is not in the others, and one inserted with
+/// [`AppendWorld::insert`](crate::world::AppendWorld::insert) is in none: entities which are
+/// only ever found by their ID need no index.
 pub struct UniqueIndex<K> {
     map: HashMap<K, AppendId>,
 }
