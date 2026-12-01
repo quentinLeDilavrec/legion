@@ -11,6 +11,7 @@ use legion::internals::storage::{
     archetype::{Archetype, ArchetypeIndex, EntityLayout},
     component::{Component, ComponentTypeId},
     index::SearchIndex,
+    list::{ListStorage, ListValue},
     spec::StorageSpec,
     split_enum::{EnumStorage, SplitEnum},
     ComponentStorage, Components, PackOptions, UnknownComponentStorage,
@@ -262,6 +263,19 @@ impl AppendWorld {
         );
     }
 
+    /// Keeps the `Vec<V>` components in a [`ListStorage`]: the elements of every entity's vector
+    /// are moved into one flat array per archetype, and are read-only from then on. The entity
+    /// inserts a `Vec<V>`, and reads a `&[V]` with [`get_list`](Self::get_list).
+    ///
+    /// # Panics
+    /// Panics if an entity already has a `Vec<V>`.
+    pub fn store_list<V: ListValue>(&mut self) {
+        self.choose(
+            ComponentTypeId::of::<Vec<V>>(),
+            StorageSpec::of::<ListStorage<V>>(),
+        );
+    }
+
     /// Keeps the component types of `group` together, in records with one slot for each. Read
     /// them with [`get_in`](Self::get_in) and `InterleavedStorage`.
     ///
@@ -439,6 +453,15 @@ impl AppendWorld {
     pub fn get_in<T: Component, S: ComponentStorage<T>>(&self, id: AppendId) -> Option<&T> {
         let storage = self.storage_as::<S>(ComponentTypeId::of::<T>())?;
         storage.get(id.archetype())?.into_get(id.index())
+    }
+
+    /// Returns the entity's list of `V`s. See [`store_list`](Self::store_list).
+    ///
+    /// # Panics
+    /// Panics if the world keeps `Vec<V>` in another storage than a `ListStorage`.
+    pub fn get_list<V: ListValue>(&self, id: AppendId) -> Option<&[V]> {
+        let storage = self.storage_as::<ListStorage<V>>(ComponentTypeId::of::<Vec<V>>())?;
+        storage.get(id.archetype())?.get(id.index())
     }
 
     /// Returns a view of the entity's enum `E`. See [`store_enum`](Self::store_enum).

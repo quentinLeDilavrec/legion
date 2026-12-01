@@ -278,6 +278,110 @@ fn components_in_a_chosen_storage_are_dropped_exactly_once() {
     assert_eq!(Arc::strong_count(&marker), 1);
 }
 
+// ---- Variable-sized lists ----
+
+/// A node whose children are listed by ID, without a heap block per node: the lists of all the
+/// nodes of an archetype are one flat array, and are read-only once the node is inserted.
+#[test]
+fn lists_of_children_share_one_array() {
+    let mut world = AppendWorld::default();
+    world.store_list::<AppendId>();
+    world.freeze::<ExternalId>();
+    let mut index = UniqueIndex::<ExternalId>::new();
+    let mut add = |world: &mut AppendWorld, i: u64, children: Vec<AppendId>| {
+        world
+            .insert_unique(&mut index, (ExternalId(i), children), |key| {
+                *key.get::<ExternalId>()
+            })
+            .id()
+    };
+
+    // Children come first, so a node only points back.
+    let leaves: Vec<_> = (0..4).map(|i| add(&mut world, i, vec![])).collect();
+    let pair = add(&mut world, 10, vec![leaves[0], leaves[1]]);
+    let all = add(&mut world, 11, leaves.clone());
+    let root = add(&mut world, 12, vec![pair, all]);
+
+    assert_eq!(world.get_list::<AppendId>(leaves[2]), Some(&[][..]));
+    assert_eq!(
+        world.get_list::<AppendId>(pair),
+        Some(&[leaves[0], leaves[1]][..])
+    );
+    assert_eq!(world.get_list::<AppendId>(all), Some(&leaves[..]));
+    assert_eq!(world.get_list::<AppendId>(root), Some(&[pair, all][..]));
+    // Same archetype, same position: IDs are as for any other component.
+    assert_eq!(root.to_string(), "0:6");
+}
+
+#[test]
+fn a_frozen_list_can_key_an_index_and_share_subtrees() {
+    let mut world = AppendWorld::default();
+    world.store_list::<AppendId>();
+    world.freeze::<Vec<AppendId>>();
+    let mut index = UniqueIndex::<Vec<AppendId>>::new();
+    let mut insert = |world: &mut AppendWorld, children: Vec<AppendId>| {
+        world.insert_unique(&mut index, (children,), |key| {
+            key.get::<Vec<AppendId>>().clone()
+        })
+    };
+
+    let leaf = insert(&mut world, vec![]).id();
+    let a = insert(&mut world, vec![leaf, leaf]);
+    let b = insert(&mut world, vec![leaf, leaf]);
+
+    assert!(a.is_new());
+    assert_eq!(
+        b,
+        Inserted::Existing(a.id()),
+        "the same children are one node"
+    );
+    assert_eq!(world.len(), 2);
+    assert_eq!(world.get_list::<AppendId>(a.id()), Some(&[leaf, leaf][..]));
+}
+
+/// The storage has no mutable access, so there is nothing to forbid: the ordinary mutable accessor
+/// does not reach it, and says so.
+#[test]
+#[should_panic(expected = "not in its `Component::Storage`")]
+fn a_list_cannot_be_borrowed_mutably() {
+    let mut world = AppendWorld::default();
+    world.store_list::<u32>();
+    world.freeze::<ExternalId>();
+    let mut index = UniqueIndex::<ExternalId>::new();
+    let id = world
+        .insert_unique(&mut index, (ExternalId(0), vec![1u32, 2]), |key| {
+            *key.get::<ExternalId>()
+        })
+        .id();
+
+    let _ = world.get_mut::<Vec<u32>>(id);
+}
+
+#[test]
+fn lists_and_enums_and_ordinary_components_live_together() {
+    let mut world = AppendWorld::default();
+    world.store_list::<u32>();
+    world.store_enum::<Children>();
+    world.freeze::<ExternalId>();
+    let mut index = UniqueIndex::<ExternalId>::new();
+    let ids: Vec<_> = (0..20u64)
+        .map(|i| {
+            world
+                .insert_unique(
+                    &mut index,
+                    (ExternalId(i), vec![i as u32; (i % 4) as usize], node(i)),
+                    |key| *key.get::<ExternalId>(),
+                )
+                .id()
+        })
+        .collect();
+
+    assert_eq!(world.archetype_count(), 1);
+    assert_eq!(world.get_list::<u32>(ids[7]), Some(&[7, 7, 7][..]));
+    assert_eq!(owned(world.get_enum::<Children>(ids[7]).unwrap()), node(7));
+    assert_eq!(world.get::<ExternalId>(ids[7]), Some(&ExternalId(7)));
+}
+
 // ---- Several storages at once ----
 
 /// One entity, three components, three kinds of storage.

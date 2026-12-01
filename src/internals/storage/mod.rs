@@ -22,6 +22,7 @@ pub mod group;
 pub mod index;
 #[cfg(feature = "strided")]
 pub mod interleaved;
+pub mod list;
 pub mod packed;
 pub mod raw_alloc;
 pub mod slicevec;

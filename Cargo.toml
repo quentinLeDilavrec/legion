@@ -124,6 +124,11 @@ required-features = ["internals"]
 test = true
 
 [[example]]
+name = "mixed_storages"
+required-features = ["internals"]
+test = true
+
+[[example]]
 name = "mmap_storage"
 required-features = ["internals"]
 test = true

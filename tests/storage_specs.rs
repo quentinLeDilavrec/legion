@@ -22,6 +22,7 @@ use legion::{
         storage::{
             archetype::{ArchetypeIndex, EntityLayout},
             component::ComponentTypeId,
+            list::{self, ListStorage},
             packed::PlainStorage,
             spec::StorageSpec,
             split_enum::EnumStorage,
@@ -336,6 +337,104 @@ fn the_chosen_storage_travels_with_the_entities_to_another_world() {
         .get(location.component().get())
         .unwrap();
     assert_eq!(to_owned(view), expected[299]);
+}
+
+// ---- Variable-sized lists ----
+
+fn register_lists(layout: &mut EntityLayout) {
+    list::register_in::<u32>(layout);
+}
+
+fn adjacency(count: u32) -> Vec<Vec<u32>> {
+    (0..count)
+        .map(|i| (0..i % 5).map(|k| i * 100 + k).collect())
+        .collect()
+}
+
+fn list_of(world: &World, entity: Entity) -> Vec<u32> {
+    let at = location(world, entity);
+    storage_of::<ListStorage<u32>>(world, ComponentTypeId::of::<Vec<u32>>())
+        .get(at.archetype())
+        .unwrap()
+        .get(at.component().get())
+        .unwrap()
+        .to_vec()
+}
+
+#[test]
+fn a_source_can_put_variable_sized_lists_in_a_flat_storage() {
+    let mut world = World::default();
+    let expected = adjacency(50);
+    let entities = world
+        .extend(stored(register_lists, expected.clone()))
+        .to_vec();
+
+    for i in [0, 1, 4, 5, 49] {
+        assert_eq!(list_of(&world, entities[i]), expected[i], "entity {i}");
+    }
+    // One array for all of them, not a block per entity.
+    let storage = storage_of::<ListStorage<u32>>(&world, ComponentTypeId::of::<Vec<u32>>());
+    let slice = storage.get(ArchetypeIndex(0)).unwrap();
+    assert_eq!(slice.values(), expected.concat());
+}
+
+#[test]
+fn removing_entities_keeps_lists_aligned_and_packing_closes_the_holes() {
+    let mut world = World::default();
+    let mut model = adjacency(80);
+    let mut entities = world.extend(stored(register_lists, model.clone())).to_vec();
+
+    for index in [0, 40, 3, 3, 60, 10] {
+        let removed = entities.swap_remove(index);
+        model.swap_remove(index);
+        assert!(world.remove(removed));
+    }
+    for (entity, expected) in entities.iter().zip(&model) {
+        assert_eq!(&list_of(&world, *entity), expected);
+    }
+
+    world.pack(PackOptions::force());
+
+    let storage = storage_of::<ListStorage<u32>>(&world, ComponentTypeId::of::<Vec<u32>>());
+    assert!(storage.get(ArchetypeIndex(0)).unwrap().is_compact());
+    for (entity, expected) in entities.iter().zip(&model) {
+        assert_eq!(&list_of(&world, *entity), expected);
+    }
+}
+
+#[test]
+fn lists_move_to_another_world_with_their_storage() {
+    let mut source = World::default();
+    let expected = adjacency(30);
+    let entities = source
+        .extend(stored(register_lists, expected.clone()))
+        .to_vec();
+
+    let mut destination = World::default();
+    destination.move_from(&mut source, &any());
+
+    assert_eq!(destination.len(), 30);
+    assert_eq!(list_of(&destination, entities[29]), expected[29]);
+}
+
+/// Lists are read-only: the world has no way to write them, and queries do not read them.
+#[test]
+#[should_panic(expected = "not in its `Component::Storage`")]
+fn a_query_over_lists_panics() {
+    let mut world = World::default();
+    world.extend(stored(register_lists, adjacency(5)));
+
+    let _ = <&Vec<u32>>::query().iter(&world).count();
+}
+
+/// `Vec<u32>` is also an ordinary component, so the world refuses the second storage.
+#[test]
+#[should_panic(expected = "a component type has one storage per world")]
+fn lists_are_refused_where_vecs_are_already_ordinary_components() {
+    let mut world = World::default();
+    world.push((vec![1u32, 2],));
+
+    world.extend(stored(register_lists, adjacency(3)));
 }
 
 // ---- Interleaved records ----
