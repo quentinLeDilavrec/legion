@@ -18,6 +18,7 @@ use legion::internals::storage::{
 };
 
 use crate::{
+    csr::{CsrSlice, CsrStorage},
     id::AppendId,
     index::{Inserted, UniqueIndex},
 };
@@ -276,6 +277,19 @@ impl AppendWorld {
         );
     }
 
+    /// Keeps the `Vec<V>` components in a [`CsrStorage`]: the lists of an archetype are one flat
+    /// array and `n + 1` offsets, as in a CSR graph. That only works because this world never
+    /// removes entities. Read them with [`get_csr`](Self::get_csr) and [`csr`](Self::csr).
+    ///
+    /// # Panics
+    /// Panics if an entity already has a `Vec<V>`, or if they are to be kept in another storage.
+    pub fn store_csr<V: ListValue>(&mut self) {
+        self.choose(
+            ComponentTypeId::of::<Vec<V>>(),
+            StorageSpec::of::<CsrStorage<V>>(),
+        );
+    }
+
     /// Keeps the component types of `group` together, in records with one slot for each. Read
     /// them with [`get_in`](Self::get_in) and `InterleavedStorage`.
     ///
@@ -297,6 +311,14 @@ impl AppendWorld {
     }
 
     fn choose(&mut self, type_id: ComponentTypeId, spec: StorageSpec) {
+        if let Some(chosen) = self.choices.0.get(&type_id) {
+            assert!(
+                chosen.storage_name() == spec.storage_name(),
+                "`{type_id}` is already to be kept in a `{}`, not in a `{}`",
+                chosen.storage_name().unwrap_or("?"),
+                spec.storage_name().unwrap_or("?"),
+            );
+        }
         assert!(
             !self
                 .archetypes
@@ -453,6 +475,23 @@ impl AppendWorld {
     pub fn get_in<T: Component, S: ComponentStorage<T>>(&self, id: AppendId) -> Option<&T> {
         let storage = self.storage_as::<S>(ComponentTypeId::of::<T>())?;
         storage.get(id.archetype())?.into_get(id.index())
+    }
+
+    /// Returns the entity's list of `V`s, kept in CSR form. See [`store_csr`](Self::store_csr).
+    ///
+    /// # Panics
+    /// Panics if the world keeps `Vec<V>` in another storage than a `CsrStorage`.
+    pub fn get_csr<V: ListValue>(&self, id: AppendId) -> Option<&[V]> {
+        self.csr(id.archetype())?.get(id.index())
+    }
+
+    /// The lists of an archetype, with their `offsets()` and `values()` as flat slices.
+    ///
+    /// # Panics
+    /// As [`get_csr`](Self::get_csr).
+    pub fn csr<V: ListValue>(&self, archetype: ArchetypeIndex) -> Option<CsrSlice<'_, V>> {
+        self.storage_as::<CsrStorage<V>>(ComponentTypeId::of::<Vec<V>>())?
+            .get(archetype)
     }
 
     /// Returns the entity's list of `V`s. See [`store_list`](Self::store_list).

@@ -16,10 +16,13 @@
 // This is an example API: the demo below does not call every method.
 #![allow(dead_code)]
 
+mod csr;
 mod id;
 mod index;
 mod world;
 
+#[cfg(test)]
+mod csr_tests;
 #[cfg(test)]
 mod storage_tests;
 #[cfg(test)]
@@ -137,6 +140,67 @@ fn main() {
             world.get::<Color>(id)
         );
     }
+
+    citation_graph();
+}
+
+/// Lists of variable length, one per entity, stored as a CSR graph.
+///
+/// Paper `i` cites a few older papers, so the graph has no cycle. The world never removes
+/// anything, which is what lets the lists be `n + 1` offsets and one flat array of citations,
+/// with no heap block per paper. Algorithms can then read them as the plain slices they are.
+fn citation_graph() {
+    let mut world = AppendWorld::default();
+    world.store_csr::<u32>();
+    world.freeze::<ExternalId>();
+    let mut papers = UniqueIndex::<ExternalId>::new();
+
+    const PAPERS: u32 = 10_000;
+    for i in 0..PAPERS {
+        // Cites the papers at square distances: 1, 4, 9, ... back, while there are some.
+        let cites: Vec<u32> = (1..)
+            .map(|k| k * k)
+            .take_while(|back| *back <= i % 40)
+            .map(|back| i - back)
+            .collect();
+        world.insert_unique(&mut papers, (ExternalId(u64::from(i)), cites), |key| {
+            *key.get::<ExternalId>()
+        });
+    }
+
+    let graph = world
+        .csr::<u32>(legion::internals::storage::archetype::ArchetypeIndex(0))
+        .expect("the archetype exists");
+    let (offsets, citations) = (graph.offsets(), graph.values());
+    println!(
+        "\ncitation graph: {} papers, {} citations",
+        graph.len(),
+        citations.len()
+    );
+    println!(
+        "CSR: {} bytes of offsets + {} bytes of citations; {} Vec<u32>s would take {} bytes \
+         of headers alone, plus a heap block each",
+        std::mem::size_of_val(offsets),
+        std::mem::size_of_val(citations),
+        graph.len(),
+        graph.len() * std::mem::size_of::<Vec<u32>>(),
+    );
+
+    // How often is each paper cited? One pass over the flat array.
+    let mut cited = vec![0u32; graph.len()];
+    for &paper in citations {
+        cited[paper as usize] += 1;
+    }
+    let (most, times) = cited
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, times)| **times)
+        .expect("there are papers");
+    println!("most cited: paper {most}, {times} times");
+    println!(
+        "paper 39 cites {:?}",
+        world.get_csr::<u32>(world.entities().nth(39).unwrap())
+    );
 }
 
 // Sample components used by the demo and the tests.
